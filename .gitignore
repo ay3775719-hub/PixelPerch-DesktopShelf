@@ -1,0 +1,17 @@
+/out/
+**/target/
+**/__pycache__/
+**/data/
+*.log
+*.pdb
+*.exe
+*.zip
+*.lnk
+*.tmp
+*.pre-v4
+**/已移出.txt
+**/check.txt
+**/preview.png
+**/error.txt
+.env
+.env.*

@@ -1,0 +1,106 @@
+﻿[设计与修图]
+Adobe Photoshop 2024|Photoshop
+Adobe Photoshop 2025|Photoshop
+Adobe Photoshop 2026|Photoshop
+Adobe Illustrator 2025|AI 2025
+Adobe Illustrator 2026|AI 2026
+Adobe Photoshop 2023|Photoshop
+Adobe Illustrator 2024|AI 2024
+像素蛋糕
+醒图
+Eagle
+美图秀秀
+鲜艺AI抠图|鲜艺抠图
+Topaz Photo|Topaz
+Upscayl
+StartAI
+Adobe Illustrator 2022|AI 2022
+字由
+字魂
+bokeBag - 快捷方式|bokeBag
+WPS图片
+Frameform 四视图工作台|四视图
+MagicHut
+[影音与创作]
+Spotify
+VLC media player|VLC
+剪映专业版|剪映
+DaVinci Resolve|达芬奇
+导演工作台
+织影台 LoomCut|织影台
+OpenFilm
+网易云音乐|网易云
+汽水音乐
+QQ音乐
+酷狗音乐
+格式工厂
+格式播放器
+喜马拉雅听书|喜马拉雅
+Muse
+[AI 与开发]
+ChatGPT
+Visual Studio Code|VS Code
+Cursor
+AI Studio
+豆包
+千问
+Gemini
+Kimi 智能助手|Kimi
+Alma
+WorkBuddy
+Antigravity
+GitHub Desktop|GitHub
+Docker Desktop|Docker
+CC Switch
+Doubao
+灵析台
+云枢工坊
+影刀
+炉子
+Osase
+DeepSeek Harness|DeepSeek
+[办公与沟通]
+WeChat|微信
+Microsoft Teams|Teams
+钉钉
+微信
+QQ
+飞书
+WPS Office|WPS 办公
+Obsidian
+网易邮箱大师|网易邮箱
+百度网盘
+阿里云盘
+夸克网盘
+拼多多商家工作台|拼多多商家
+拼多多商家打印组件|商家打印
+WPS
+2345PDF转换器|PDF 转换
+极简单行阅读器|极简阅读
+番茄小说下载器|番茄小说
+页问
+飞猴助手
+LAVdata - 快捷方式|LAVdata
+[浏览与工具]
+Firefox
+Tabbit
+Google Chrome|Chrome
+Microsoft Edge|Edge
+360安全浏览器|360 浏览器
+夸克
+ego (lite)|ego
+ShareX
+Gopeed
+ToDesk
+向日葵远程控制|向日葵
+UU远程
+腾讯应用宝|应用宝
+腾讯桌面整理|桌面整理
+火绒安全软件|火绒安全
+金山数据恢复大师|数据恢复
+Clash Verge
+CPUID CPU-Z MSI|CPU-Z
+keyviz
+Synology Assistant|Synology
+DS-R1 一键安装工具|DS-R1 安装
+360浏览器

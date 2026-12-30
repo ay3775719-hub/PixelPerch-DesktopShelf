@@ -1,0 +1,57 @@
+# PixelPerch 1.4.2 | island + glass dock
+panels = ["calendar", "music", "todo", "notes", "shelf", "search", "ai", "widgets", "wallpapers", "tools", "taskmgr", "controls"]
+panels_version = 2
+
+[general]
+start_with_windows = false
+updates = false
+show_tray_icon = true
+language = "zh-CN"
+alt_tab = "windows"
+follow = "primary"
+
+[taskbar]
+enabled = true
+preview = false
+shape = "island"
+edge = "bottom"
+autohide = true
+show_on_notification = true
+height = 48.0
+gap = 8.0
+zoom = true
+highlight = true
+recycle_bin = true
+desktop = true
+clock = true
+net_speed = true
+win_keys = false
+start_opens = "pixelperch"
+search_opens = "pixelperch"
+
+[island]
+dodge = "off"
+reserve = false
+key = "off"
+
+[clipboard]
+enabled = false
+capture_private = false
+
+[preview]
+enabled = false
+
+[search]
+key = "off"
+
+[screenshots]
+key = "off"
+copy = false
+
+[popups]
+notifications = false
+volume = false
+mic = false
+caps_lock = false
+brightness = false
+bluetooth = false

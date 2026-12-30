@@ -1,0 +1,48 @@
+--- a/src/taskbar/winwatch.rs
++++ b/src/taskbar/winwatch.rs
+@@ -371,6 +371,12 @@
+     known && covers(size(p.rcNormalPosition), size(m.rcMonitor), p.flags.contains(WPF_RESTORETOMAXIMIZED))
+ }
+ 
++/// Muse's WinUI host can leave its web content clipped when another
++/// thread restores the window and immediately changes foreground.
++fn restore_in_app(class: &str, app: Option<&str>) -> bool {
++    class == "WinUIDesktopWin32WindowClass" && app == Some("Facebook.Muse_8xx8rvfyw5nnt!App")
++}
++
+ ///
+ /// Each step can wait for the program: once another window was chosen
+ /// meanwhile (`turn` is over), this one no longer comes in front of it.
+@@ -388,6 +394,15 @@
+     }
+     unsafe {
+         if IsIconic(hwnd).as_bool() {
++            // Let Muse process its own restore in its UI queue. Do not follow
++            // a successful post with a second restore or a forced activation.
++            let class = class_of(hwnd);
++            if class == "WinUIDesktopWin32WindowClass"
++                && restore_in_app(&class, process_aumid(pid_of(h)).as_deref())
++                && PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_ok()
++            {
++                return;
++            }
+             let _ = ShowWindow(hwnd, SW_RESTORE);
+         }
+         // A window can leave the minimised state but stay parked (#131).
+@@ -763,6 +778,16 @@
+     }
+ 
+     #[test]
++    fn only_the_packaged_muse_winui_window_restores_itself() {
++        let class = "WinUIDesktopWin32WindowClass";
++        let app = Some("Facebook.Muse_8xx8rvfyw5nnt!App");
++        assert!(restore_in_app(class, app));
++        assert!(!restore_in_app(class, None));
++        assert!(!restore_in_app(class, Some("Other.App_123!App")));
++        assert!(!restore_in_app("Chrome_WidgetWin_1", app));
++    }
++
++    #[test]
+     fn only_a_window_where_minimised_ones_go_is_parked() {
+         assert!(parked_at(-32000, -32000));
+         // Maximised on this screen, and on ones left of and above it.

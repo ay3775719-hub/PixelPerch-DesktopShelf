@@ -1,0 +1,28 @@
+# 维护便携包
+
+在 Windows x64、Visual Studio 的 x64 开发者 PowerShell 中运行。需要 Rust MSVC、Windows SDK、.NET Framework 4.x 编译器和 Python 3.11+。从仓库根目录执行。
+
+```powershell
+New-Item -ItemType Directory -Path out -Force | Out-Null
+$cs = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+& $cs /nologo /optimize+ /platform:x64 /target:winexe /win32manifest:source\DesktopShelf\shelf.manifest /out:out\DesktopShelf.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll source\DesktopShelf\DesktopShelf.cs
+if ($LASTEXITCODE) { throw 'DesktopShelf build failed' }
+Push-Location source\PixelPerch
+try {
+    $env:CARGO_ENCODED_RUSTFLAGS = @('-C','target-feature=+crt-static',"--remap-path-prefix=$($PWD.Path)=project","--remap-path-prefix=$env:USERPROFILE=profile") -join [char]31
+    cargo build --locked --release
+    if ($LASTEXITCODE) { throw 'PixelPerch build failed' }
+} finally {
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    Pop-Location
+}
+python package.py out\DesktopShelf.exe source\PixelPerch\target\release\pixelperch.exe out\PixelPerch-DesktopShelf-win-x64.zip
+```
+
+建议使用新的构建会话。若设置过自定义 CARGO_HOME 或 CARGO_TARGET_DIR，请一并重映射路径，并按实际产物修改最后一行。打包脚本只读取指定的两个 EXE、默认模板及上游许可，拒绝覆盖已有的输出 ZIP。发布前检查压缩包内容、签名状态和嵌入路径。
+
+首发的 PixelPerch 使用 Rust 1.101.0 及本机独立的 Microsoft SDK 资源编译器构建。分发副本将只读数据段中的 64 处构建机 Cargo 源码路径替换为等长的匿名路径，未改动指令段。这里保留了上游标准 MSVC 构建入口，版本、路径和工具链差异可能导致文件哈希不同。
+
+## 自检
+
+在解压后的独立测试目录执行 DesktopShelf.exe --check，可检查分类加载与预览渲染。自检生成的 check.txt 和 preview.png 可能含目标电脑信息，请勿提交。测试实际模式切换前请先退出其他副本，确认有「恢复原桌面.cmd」。验证原桌面恢复、智能隐藏、应用闪烁唤出及 Muse 图标连续打开和收起。
