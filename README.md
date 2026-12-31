@@ -1,16 +1,16 @@
 # PixelPerch + DesktopShelf
 
-Windows x64 私人便携版，包含玻璃程序坞、灵动岛、六个桌面分类区和蓝色 Muse 图标的窗口还原修复。
+Windows x64 社区便携版，包含玻璃程序坞、灵动岛、六个桌面分类区和蓝色 Muse 图标的窗口还原修复。
 
 **[下载 Windows x64 便携包](https://github.com/ay3775719-hub/PixelPerch-DesktopShelf/releases/latest/download/PixelPerch-DesktopShelf-win-x64.zip)**　·　[版本与校验文件](https://github.com/ay3775719-hub/PixelPerch-DesktopShelf/releases/latest)
 
 ## 分享和使用
 
-给别人试用时，直接发送从 Release 下载的 **PixelPerch-DesktopShelf-win-x64.zip** 原包。收到 ZIP 的人不用登录 GitHub，也不用安装编译工具。私有仓库的链接只对拥有读取权限的账号有效。请勿转发自己用过的整个文件夹，运行后其中可能保存个人设置和历史记录。
+可以分享上面的下载链接，也可以直接发送从 Release 下载的 **PixelPerch-DesktopShelf-win-x64.zip** 原包。下载和使用无需登录 GitHub，无需编译。请勿转发自己用过的整个文件夹，运行后其中可能保存个人设置和历史记录。
 
 ## 换一台电脑使用
 
-1. 登录有权访问此私有仓库的 GitHub 账号，下载上方便携包。GitHub 的 Code → Download ZIP 只含源码。
+1. 点击上方「下载 Windows x64 便携包」。GitHub 的 Code → Download ZIP 只含源码。
 2. 将 ZIP **全部解压到可写的独立文件夹**，例如个人文档目录下的 PixelPerch-DesktopShelf。保留内部目录结构。先正常退出其他任务栏替代程序。
 3. 双击 **桌面模式切换.cmd**。等几秒，原任务栏和桌面图标会隐藏，程序坞、灵动岛和六个分类区会出现。可为这个文件创建新的桌面快捷方式。
 4. 点击左上角 **原桌面**，或在分类区右键选择「切回 Windows 原桌面」。如果分类区不可见，双击 **恢复原桌面.cmd**。若图标仍不可见，右键桌面 → 查看 → 显示桌面图标。若程序坞仍在，右键其空白区域选择退出。
