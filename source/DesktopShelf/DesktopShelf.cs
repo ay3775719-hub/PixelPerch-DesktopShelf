@@ -214,6 +214,7 @@ static class DocumentPins {
  sealed class Settings {
   public string[] Names=new string[6];
   public string[] Sources=new string[6];
+  public string[] SaveDirs=new string[6];
   public long[] Since=new long[6];
   public Dictionary<string,int> Apps=new Dictionary<string,int>(cmp);
   public List<Pin> Pins=new List<Pin>();
@@ -232,6 +233,7 @@ static class DocumentPins {
    if(a.Length<3||!Int32.TryParse(a[1],out i)||i<0||i>=6)continue;
    if(a[0]=="G"&&a[2].Trim().Length>0)s.Names[i]=a[2];
    if(a[0]=="A"&&a[2].Length>0)s.Apps[a[2]]=i;
+   if(a[0]=="S"&&Path.IsPathRooted(a[2]))s.SaveDirs[i]=a[2];
    if(a[0]=="W"&&Path.IsPathRooted(a[2])){
     s.Sources[i]=a[2];
     if(a.Length>3)Int64.TryParse(a[3],out s.Since[i]);
@@ -246,6 +248,7 @@ static class DocumentPins {
   var lines=new List<string>();
   for(int i=0;i<6;i++)if(!String.IsNullOrEmpty(s.Names[i]))lines.Add("G\t"+i+"\t"+s.Names[i]);
   for(int i=0;i<6;i++)if(s.Sources[i]!=null)lines.Add("W\t"+i+"\t"+s.Sources[i]+"\t"+s.Since[i]);
+  for(int i=0;i<6;i++)if(s.SaveDirs[i]!=null)lines.Add("S\t"+i+"\t"+s.SaveDirs[i]);
   lines.AddRange(s.Apps.Select(a=>"A\t"+a.Value+"\t"+a.Key));
   for(int i=0;i<6;i++)foreach(var path in s.Order[i])lines.Add("O\t"+i+"\t"+path);
   lines.AddRange(s.Pins.Select(p=>(p.Folder?"F":"D")+"\t"+p.Group+"\t"+p.Path+"\t"+p.Label+"\t"+p.Id));
@@ -324,15 +327,20 @@ static class DocumentPins {
    Feedback.ShowNote("已重新关联，双击文档打开","",null,2700);
   }
  }
- public static void Associate(int index,string path,bool onlyNew){
+ public static void Associate(int index,string path,bool onlyNew){SetSource(index,path,onlyNew,false);}
+ public static void SaveDirectory(int index,string path){SetSource(index,path,false,true);}
+ static void SetSource(int index,string path,bool onlyNew,bool saveDir){
   var s=Read();
   if(path!=null){
-   path=new DirectoryInfo(path).FullName;
+   path=new DirectoryInfo(path).FullName.TrimEnd('\\');
+   if(path.Length<=2)throw new IOException("不能关联磁盘根目录。");
    if(!Directory.Exists(path)||path.StartsWith(@"\\")||new DriveInfo(Path.GetPathRoot(path)).DriveType!=DriveType.Fixed||
       Directory.GetParent(path)==null||(File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
     throw new IOException("请选择本地普通文件夹，不能关联整个磁盘、链接或网络目录。");
-   if(s.Sources.Where((p,i)=>i!=index).Any(p=>cmp.Equals(p,path)))throw new IOException("该目录已关联其他分类。");
+   if(s.Sources.Where((p,i)=>saveDir||i!=index).Concat(s.SaveDirs.Where((p,i)=>!saveDir||i!=index)).Any(p=>cmp.Equals(p,path)))
+    throw new IOException("该目录已经关联，请换一个目录或先取消原关联。");
   }
+  if(saveDir){s.SaveDirs[index]=path;Save(s);return;}
   s.Sources[index]=path;s.Since[index]=onlyNew?DateTime.UtcNow.Ticks:0;Save(s);
  }
  public static void Apply(List<Section> groups){
@@ -354,7 +362,8 @@ static class DocumentPins {
     Section=g.Name,Document=!p.Folder,Folder=p.Folder,PinnedFolder=p.Folder,
     Broken=!Matches(p,LocalId(p.Path))}).ToList();
    g.Items.InsertRange(0,pins);
-   var linked=LinkedFiles.Snapshot(i,s.Sources[i],s.Since[i]).Where(path=>!pinned.Contains(path))
+   var linked=LinkedFiles.Snapshot(i+6,s.SaveDirs[i],-1).Concat(LinkedFiles.Snapshot(i,s.Sources[i],s.Since[i]))
+    .Distinct(cmp).Where(path=>!pinned.Contains(path)&&!g.Items.Any(item=>cmp.Equals(path,item.Full)))
     .Select(path=>new Entry{Full=path,Name=Path.GetFileName(path),Label=Path.GetFileName(path),Document=true,Linked=true,Section=g.Name});
    g.Items.InsertRange(pins.Count,linked);
    if(s.Order[i].Count>0){
@@ -439,9 +448,9 @@ static class LinkedFiles {
   try{Marshal.ThrowExceptionForHR(hr);return Marshal.PtrToStringUni(ptr);}
   finally{Marshal.FreeCoTaskMem(ptr);}
  }
- static string[] sources=new string[6];
- static long[] since=new long[6];
- static string[][] lists=Enumerable.Range(0,6).Select(i=>new string[0]).ToArray();
+ static string[] sources=new string[12];
+ static long[] since=new long[12];
+ static string[][] lists=Enumerable.Range(0,12).Select(i=>new string[0]).ToArray();
  static bool busy;
  public static string Source(int index){return sources[index];}
  public static bool NewOnly(int index){return since[index]>0;}
@@ -457,7 +466,7 @@ static class LinkedFiles {
   var skip=FileAttributes.ReparsePoint|FileAttributes.Hidden|FileAttributes.System|FileAttributes.Temporary;
   var files=new DirectoryInfo(path).EnumerateFiles().Where(f=>(f.Attributes&skip)==0&&
    !partial.Contains(f.Extension)&&!f.Name.StartsWith("~$")&&!f.Name.StartsWith(".")&&
-   (start>0?f.CreationTimeUtc.Ticks>=start:DocumentPins.Accepts(f.FullName)));
+   (start<0?true:start>0?f.CreationTimeUtc.Ticks>=start:DocumentPins.Accepts(f.FullName)));
   if(start>0)return files.OrderByDescending(f=>f.CreationTimeUtc).ThenBy(f=>f.Name).Select(f=>f.FullName).ToArray();
   return files.OrderByDescending(f=>f.LastWriteTimeUtc).ThenBy(f=>f.Name).Take(100).Select(f=>f.FullName).ToArray();
  }
@@ -465,18 +474,20 @@ static class LinkedFiles {
   if(busy||sources.All(x=>x==null))return;
   busy=true;
   var paths=(string[])sources.Clone();var dates=(long[])since.Clone();
-  var results=new string[6][];
+  var results=new string[12][];
   var worker=new System.ComponentModel.BackgroundWorker();
   worker.DoWork+=delegate{
-   for(int i=0;i<6;i++)if(paths[i]!=null){
+   for(int i=0;i<12;i++)if(paths[i]!=null){
     try{results[i]=Scan(paths[i],dates[i]);}catch(IOException){}catch(UnauthorizedAccessException){}
    }
   };
   worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs e){
    worker.Dispose();busy=false;
-   if(e.Error!=null||Control.MouseButtons!=MouseButtons.None)return;
+   if(e.Error!=null)return;
+   // Defer only while our own panels are being used, not clicks in other programs.
+   if(PanelWindow.BusyWithMouse())return;
    bool changed=false;
-   for(int i=0;i<6;i++){
+   for(int i=0;i<12;i++){
     if(results[i]==null||dates[i]!=since[i]||paths[i]!=sources[i]||lists[i].SequenceEqual(results[i]))continue;
     lists[i]=results[i];changed=true;
    }
@@ -610,7 +621,7 @@ static class Shelf {
   icons[key]=b;return b;
  }
  public static void Launch(string path){
-  var th=new Thread(delegate(){ try{Process.Start(new ProcessStartInfo(path){UseShellExecute=true});}catch(Exception e){MessageBox.Show(e.Message,"无法打开");}});
+  var th=new Thread(delegate(){ try{Process.Start(new ProcessStartInfo(path){UseShellExecute=true});Recent.Record(path,false);}catch(Exception e){MessageBox.Show(e.Message,"无法打开");}});
   th.SetApartmentState(ApartmentState.STA);th.Start();
  }
  public static void Browse(){OpenExplorer(Desk,false);}
@@ -675,6 +686,47 @@ static class Shelf {
   try{Load(true);foreach(var p in Panels){p.Page=0;p.Draw();}}
   catch(Exception e){MessageBox.Show(e.Message,"分类设置");}
  }
+ // Native icons are a temporary view, never a persistent Explorer preference.
+ static Form iconBar;
+ public static bool ShowingIcons {get{return iconBar!=null;}}
+ public static void BackToGroups(){
+  if(iconBar==null)return;
+  var bar=iconBar;iconBar=null;
+  try{
+   DesktopMode.Native(false);
+   foreach(var p in Panels){p.ClearSelection();p.EnsureDesktop(PanelWindow.FindDesktop());}
+   RefreshCategories();
+  }catch{Stop();throw;}
+  finally{bar.Dispose();}
+ }
+ public static void SwitchIcons(){
+  if(ShowingIcons||quitting||DesktopMode.Exiting())return;
+  FileFinder.Dismiss();if(finder!=null)finder.Hide();
+  var bar=new Form{Text="DesktopShelf.Native",FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,
+   StartPosition=FormStartPosition.Manual,ClientSize=new Size(212,39),BackColor=Color.FromArgb(29,38,49),KeyPreview=true};
+  var back=new Button{Text="返回分类区",Font=small,ForeColor=Color.White,BackColor=Color.FromArgb(47,85,112),FlatStyle=FlatStyle.Flat};
+  var exit=new Button{Text="原桌面",Font=small,ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+  back.FlatAppearance.BorderSize=exit.FlatAppearance.BorderSize=0;
+  back.SetBounds(3,3,122,33);exit.SetBounds(128,3,81,33);
+  bar.Controls.Add(back);bar.Controls.Add(exit);
+  back.Click+=delegate{Guard(BackToGroups);};exit.Click+=delegate{Stop();};
+  bar.FormClosing+=delegate(object sender,FormClosingEventArgs e){
+   if(e.CloseReason==CloseReason.UserClosing&&ShowingIcons){e.Cancel=true;bar.BeginInvoke(new Action(delegate{Guard(BackToGroups);}));}
+  };
+  bar.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.KeyCode==Keys.Escape)Guard(BackToGroups);};
+  try{
+   CloseBrowser();
+   var work=Work();bar.Location=new Point(work.Left+(work.Width-bar.Width)/2,work.Bottom-bar.Height-6);
+   iconBar=bar;
+   DesktopMode.Native(true);
+   foreach(var p in Panels)p.HidePanel();
+   bar.Show();PanelWindow.AnchorWindow(bar.Handle,PanelWindow.FindDesktop());
+  }catch{
+   iconBar=null;bar.Dispose();
+   try{DesktopMode.Native(false);}catch{Stop();}
+   throw;
+  }
+ }
  static bool quitting=false;
  public static void Stop(){quitting=true;Application.ExitThread();}
  [STAThread]static int Main(string[] args){
@@ -730,14 +782,19 @@ static class Shelf {
     int gone=0;
     timer.Tick+=delegate{
      if(quitting)return;
-     if(Browser!=null)Browser.Hover();
-     foreach(var p in Panels)p.Hover();
+     if(!ShowingIcons&&Browser!=null)Browser.Hover();
+     if(!ShowingIcons)foreach(var p in Panels)p.Hover();
      if(DesktopMode.Exiting()){Stop();return;}
      if(++ticks%4!=0)return;
      if(!Glass.IsUp()){if(++gone>5){Stop();return;}}else gone=0;
-     if(refresh.WaitOne(0)) {Setup();Reload();}
+     if(refresh.WaitOne(0)) {if(ShowingIcons)Guard(BackToGroups);else{Setup();Reload();}}
      var desk=PanelWindow.FindDesktop();
      DesktopMode.Maintain(desk);
+     if(ShowingIcons){
+      if(iconBar.IsDisposed||Work()!=old)Guard(BackToGroups);
+      else PanelWindow.AnchorWindow(iconBar.Handle,desk);
+      return;
+     }
      foreach(var panel in Panels)panel.EnsureDesktop(desk);
      if(Browser!=null)Browser.EnsureDesktop(desk);
      if(ticks%16!=0)return;
@@ -757,6 +814,13 @@ static class Shelf {
 
 // Empty OOXML packages with a document part or a workbook and one worksheet.
 static class BlankOffice {
+ public static byte[] Slides(){
+  using(var stream=typeof(BlankOffice).Assembly.GetManifestResourceStream("DesktopShelf.Blank.pptx"))
+  using(var output=new MemoryStream()){
+   if(stream==null)throw new IOException("缺少空白演示文稿模板，请检查安装包。");
+   stream.CopyTo(output);return output.ToArray();
+  }
+ }
  const string office="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
  static void Part(ZipArchive zip,string path,string xml){
   using(var writer=new StreamWriter(zip.CreateEntry(path).Open(),new UTF8Encoding(false)))
@@ -808,7 +872,7 @@ sealed class NewFolderDialog:Form {
  public static string CreateOne(string dir,string name){return CreateItem(dir,name,"");}
  public static string CreateItem(string dir,string name,string ext){
   if(ext!=""){
-   if(ext!=".docx"&&ext!=".xlsx"&&ext!=".txt")throw new ArgumentException("不支持此格式。");
+   if(ext!=".docx"&&ext!=".xlsx"&&ext!=".pptx"&&ext!=".txt")throw new ArgumentException("不支持此格式。");
    if(name.EndsWith(ext,StringComparison.OrdinalIgnoreCase))name=name.Substring(0,name.Length-ext.Length);
   }
   if(String.IsNullOrWhiteSpace(name)||name=="."||name=="..")throw new ArgumentException("请输入有效名称。");
@@ -822,7 +886,7 @@ sealed class NewFolderDialog:Form {
   var path=Path.Combine(dir,name+ext);
   if(name.Length+ext.Length>255 || path.Length>=248)throw new PathTooLongException("路径太长，请缩短名称或选择更浅的目录。");
   if(ext!=""){
-   var bytes=ext==".txt"?new byte[0]:BlankOffice.Make(ext==".docx");
+   var bytes=ext==".txt"?new byte[0]:ext==".pptx"?BlankOffice.Slides():BlankOffice.Make(ext==".docx");
    if(File.Exists(path)||Directory.Exists(path))throw new IOException("已有同名文件或文件夹，请换一个名称。");
    using(var f=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))f.Write(bytes,0,bytes.Length);
    return path;
@@ -839,7 +903,7 @@ sealed class NewFolderDialog:Form {
  }
  public NewFolderDialog(string dir):this(dir,""){}
  public NewFolderDialog(string dir,string ext){
-  var kind=ext==""?"文件夹":ext==".txt"?"文本文档":ext==".docx"?"Word 文档":"Excel 工作簿";
+  var kind=ext==""?"文件夹":ext==".txt"?"文本文档":ext==".docx"?"Word 文档":ext==".pptx"?"PPT 演示文稿":"Excel 工作簿";
   parent=dir;
   Font=Shelf.small;Text="新建"+kind+ (ext==""?"":" ("+ext+")");FormBorderStyle=FormBorderStyle.FixedDialog;
   AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
@@ -871,6 +935,211 @@ sealed class NewFolderDialog:Form {
  }
 }
 
+
+
+sealed class ShelfMenu:ToolStripProfessionalRenderer {
+ static readonly Color bg=Color.FromArgb(29,38,49),fg=Color.FromArgb(239,245,250),edge=Color.FromArgb(69,83,98);
+ static readonly ShelfMenu renderer=new ShelfMenu(){RoundedEdges=false};
+ public static ContextMenuStrip Style(ContextMenuStrip menu){
+  if(!SystemInformation.HighContrast)Apply(menu);
+  return menu;
+ }
+ static void Apply(ToolStripDropDown menu){
+  menu.Renderer=renderer;menu.BackColor=bg;menu.ForeColor=fg;
+  var list=menu as ToolStripDropDownMenu;
+  if(list!=null){list.ShowImageMargin=false;list.ShowCheckMargin=false;}
+  foreach(ToolStripItem item in menu.Items){
+   var m=item as ToolStripMenuItem;
+   if(m==null)continue;
+   m.ForeColor=m.Text.StartsWith("删除原")?Color.FromArgb(255,160,151):fg;
+   if(m.HasDropDownItems)Apply(m.DropDown);
+  }
+ }
+ protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e){e.Graphics.Clear(bg);}
+ protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e){
+  using(var p=new Pen(edge))e.Graphics.DrawRectangle(p,0,0,e.ToolStrip.Width-1,e.ToolStrip.Height-1);
+ }
+ protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e){
+  if(!e.Item.Selected||!e.Item.Enabled)return;
+  using(var brush=new SolidBrush(Color.FromArgb(52,79,103)))e.Graphics.FillRectangle(brush,2,0,e.Item.Width-4,e.Item.Height);
+ }
+ protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e){
+  e.TextColor=e.Item.Enabled?e.Item.ForeColor:Color.FromArgb(153,171,188);base.OnRenderItemText(e);
+ }
+ protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e){e.ArrowColor=fg;base.OnRenderArrow(e);}
+ protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e){
+  using(var p=new Pen(edge))e.Graphics.DrawLine(p,8,e.Item.Height/2,e.Item.Width-8,e.Item.Height/2);
+ }
+}
+
+// Session history is restricted to the shelf. It never reads or writes Windows recent items.
+static class Recent {
+ static readonly List<string> paths=new List<string>();
+ static readonly Dictionary<string,string> identities=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+ public static bool StillSame(string path){
+  string expected;
+  lock(paths)if(!identities.TryGetValue(path,out expected))return false;
+  return expected.Length==0||expected==Cleanup.Identity(path);
+ }
+ public static void Record(string path,bool folder){
+  if(String.IsNullOrEmpty(path)||(!folder&&!DocumentPins.Accepts(path)))return;
+  string id=Cleanup.Identity(path);
+  lock(paths){
+   identities[path]=id;
+   paths.RemoveAll(x=>String.Equals(x,path,StringComparison.OrdinalIgnoreCase));
+   paths.Insert(0,path);if(paths.Count>40){identities.Remove(paths[40]);paths.RemoveAt(40);}
+  }
+ }
+ public static string[] ListPaths(){lock(paths)return paths.ToArray();}
+ public static void Clear(){lock(paths){paths.Clear();identities.Clear();}}
+}
+
+sealed class FileFinder:Form {
+ sealed class Match {
+  public string Path,Id;
+  public bool Folder;
+  public override string ToString(){return System.IO.Path.GetFileName(Path);}
+ }
+ sealed class Results {
+  public readonly List<Match> Rows=new List<Match>();
+  public int Skipped;public bool Limited;
+  public void Add(string path,bool folder){Rows.Add(new Match{Path=path,Folder=folder,Id=Cleanup.Identity(path)});}
+ }
+ static readonly FileAttributes skip=FileAttributes.System|FileAttributes.Hidden|FileAttributes.ReparsePoint;
+ static Results FindPaths(string root,string query,bool deep,CancellationToken cancel){
+  var result=new Results();query=query.Trim();
+  if(root==null){
+   foreach(var file in Recent.ListPaths()){
+    cancel.ThrowIfCancellationRequested();
+    if(Path.GetFileName(file).IndexOf(query,StringComparison.OrdinalIgnoreCase)<0)continue;
+    if(!Recent.StillSame(file))continue;
+    if(Directory.Exists(file))result.Add(file,true);
+    else if(File.Exists(file)&&DocumentPins.Accepts(file))result.Add(file,false);
+   }
+   return result;
+  }
+  if(query.Length==0)return result;
+  int seen=0;
+  var queue=new Queue<string>();queue.Enqueue(root);
+  while(queue.Count>0){
+   cancel.ThrowIfCancellationRequested();
+   var dir=queue.Dequeue();
+   try{
+    if((File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0){result.Skipped++;continue;}
+    foreach(var file in Directory.EnumerateFileSystemEntries(dir)){
+     cancel.ThrowIfCancellationRequested();
+     if(++seen>50000){result.Limited=true;return result;}
+     FileAttributes attr;
+     try{attr=File.GetAttributes(file);}
+     catch(IOException){result.Skipped++;continue;}
+     catch(UnauthorizedAccessException){result.Skipped++;continue;}
+     if((attr&skip)!=0)continue;
+     bool folder=(attr&FileAttributes.Directory)!=0;
+     if(folder&&deep)queue.Enqueue(file);
+     if(Path.GetFileName(file).IndexOf(query,StringComparison.OrdinalIgnoreCase)<0)continue;
+     result.Add(file,folder);
+     if(result.Rows.Count>=500){result.Limited=true;return result;}
+    }
+   }catch(IOException){result.Skipped++;}catch(UnauthorizedAccessException){result.Skipped++;}
+  }
+  return result;
+ }
+
+ static FileFinder current;
+ readonly string root;
+ readonly TextBox input=new TextBox();
+ readonly ListBox list=new ListBox();
+ readonly Label status=new Label();
+ readonly CheckBox deep=new CheckBox();
+ readonly Timer delay=new Timer{Interval=240};
+ CancellationTokenSource running;
+ bool pending;
+ static readonly Color muted=Color.FromArgb(176,198,216),panel=Color.FromArgb(35,47,60);
+ public static void Dismiss(){if(current!=null&&!current.IsDisposed)current.Close();}
+ public static void Open(string path){
+  if(current!=null&&!current.IsDisposed)current.Close();
+  current=new FileFinder(path);current.Show();current.Activate();current.input.Focus();
+ }
+ Button ActionButton(string title,int x,Action action){
+  var b=new Button{Text=title,BackColor=panel,ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+  b.FlatAppearance.BorderSize=0;b.SetBounds(x,411,106,34);
+  b.Click+=delegate{Shelf.Guard(action);};Controls.Add(b);return b;
+ }
+ FileFinder(string path){
+  root=path;Text=root==null?"最近打开  ·  本次会话":"搜索文件和文件夹";
+  Font=Shelf.small;BackColor=Color.FromArgb(23,31,41);ForeColor=Color.White;
+  StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedDialog;
+  MaximizeBox=false;MinimizeBox=false;KeyPreview=true;
+  ClientSize=new Size(612,462);
+  var label=new Label{Text=root??"仅显示本次通过分类区打开的文件和文件夹，退出后清空",AutoEllipsis=true,ForeColor=muted,UseMnemonic=false};
+  label.SetBounds(16,13,580,23);Controls.Add(label);
+  input.SetBounds(18,43,root==null?576:461,28);Controls.Add(input);
+  deep.Text="含子文件夹";deep.Checked=true;deep.Visible=root!=null;deep.SetBounds(490,40,114,28);Controls.Add(deep);
+  list.SetBounds(18,82,576,312);list.DrawMode=DrawMode.OwnerDrawFixed;list.ItemHeight=51;
+  list.IntegralHeight=false;list.BorderStyle=BorderStyle.None;list.BackColor=panel;list.ForeColor=Color.White;
+  list.DrawItem+=DrawRow;Controls.Add(list);
+  status.SetBounds(16,410,348,40);status.ForeColor=muted;status.TextAlign=ContentAlignment.MiddleLeft;Controls.Add(status);
+  ActionButton("定位原件",372,delegate{Choose(true);});
+  ActionButton("打开",488,delegate{Choose(false);}).BackColor=Color.FromArgb(34,105,153);
+  if(root==null){status.Width=231;ActionButton("清空记录",256,delegate{Recent.Clear();Restart();});}
+  input.TextChanged+=delegate{Restart();};deep.CheckedChanged+=delegate{Restart();};
+  delay.Tick+=delegate{delay.Stop();BeginSearch();};
+  Shown+=delegate{input.Focus();Restart();};
+  FormClosed+=delegate{delay.Dispose();pending=false;if(running!=null)running.Cancel();if(current==this)current=null;};
+  list.DoubleClick+=delegate{Shelf.Guard(delegate{Choose(false);});};
+  KeyDown+=delegate(object sender,KeyEventArgs e){
+   if(e.KeyCode==Keys.Escape){e.SuppressKeyPress=true;Close();}
+   else if(e.KeyCode==Keys.Enter&&(input.Focused||list.Focused)){e.SuppressKeyPress=true;Shelf.Guard(delegate{Choose(false);});}
+   else if(e.KeyCode==Keys.Down&&input.Focused&&list.Items.Count>0){e.SuppressKeyPress=true;list.Focus();list.SelectedIndex=0;}
+  };
+ }
+ void DrawRow(object sender,DrawItemEventArgs e){
+  if(e.Index<0||e.Index>=list.Items.Count)return;
+  var row=(Match)list.Items[e.Index];var bounds=e.Bounds;
+  using(var b=new SolidBrush((e.State&DrawItemState.Selected)!=0?Color.FromArgb(43,85,120):panel))e.Graphics.FillRectangle(b,bounds);
+  var flags=TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine|TextFormatFlags.VerticalCenter;
+  var rect=new Rectangle(12,bounds.Top+3,bounds.Width-24,23);
+  TextRenderer.DrawText(e.Graphics,(row.Folder?"[文件夹]  ":"")+row,Shelf.small,rect,Color.White,flags|TextFormatFlags.EndEllipsis);
+  rect.Y+=21;TextRenderer.DrawText(e.Graphics,row.Path,Shelf.small,rect,muted,flags|TextFormatFlags.PathEllipsis);
+ }
+ void Restart(){
+  delay.Stop();pending=false;if(running!=null)running.Cancel();list.Items.Clear();
+  if(root!=null&&String.IsNullOrWhiteSpace(input.Text)){status.Text="输入名称或扩展名，例如 .pdf";return;}
+  status.Text="正在查找…";delay.Start();
+ }
+ void BeginSearch(){
+  if(running!=null){pending=true;return;}
+  var cts=running=new CancellationTokenSource();var token=cts.Token;
+  var q=input.Text;bool sub=deep.Checked;
+  var worker=new System.ComponentModel.BackgroundWorker();
+  worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs e){e.Result=FindPaths(root,q,sub,token);};
+  worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs e){
+   running=null;worker.Dispose();cts.Dispose();
+   if(IsDisposed||Disposing)return;
+   if(pending){pending=false;BeginSearch();return;}
+   if(token.IsCancellationRequested)return;
+   if(e.Error!=null){status.Text="读取失败，请检查目录和访问权限";return;}
+   var data=(Results)e.Result;
+   list.Items.AddRange(data.Rows.ToArray());
+   if(list.Items.Count>0)list.SelectedIndex=0;
+   status.Text=(data.Rows.Count==0?(root==null&&q==""?"暂无记录":"没有找到匹配项"):data.Rows.Count+" 项")+
+    (data.Limited?" · 已达上限，请缩小范围":"")+(data.Skipped>0?" · 跳过 "+data.Skipped+" 项":"");
+  };
+  worker.RunWorkerAsync();
+ }
+ void Choose(bool locate){
+  var row=list.SelectedItem as Match;if(row==null)return;
+  if(!(row.Folder?Directory.Exists(row.Path):File.Exists(row.Path))||
+     (!String.IsNullOrEmpty(row.Id)&&Cleanup.Identity(row.Path)!=row.Id)){
+   list.Items.Remove(row);status.Text="项目已移动、替换或删除，请重新搜索";return;
+  }
+  if(locate)Shelf.OpenExplorer(row.Path,true);
+  else if(row.Folder)Shelf.OpenFolder(row.Path);
+  else if(DocumentPins.Accepts(row.Path))Shelf.Launch(row.Path);
+  else {Shelf.OpenExplorer(row.Path,true);status.Text="此类型仅在资源管理器中定位";return;}
+  Close();
+ }
+}
 
 class SearchForm:Form{
  TextBox query=new TextBox();ListBox list=new ListBox();CheckBox dirs=new CheckBox();Label count=new Label();
@@ -978,6 +1247,9 @@ class PanelWindow:NativeWindow{
  static readonly string dragKey="DesktopShelf.Internal."+Guid.NewGuid().ToString("N");
  static Entry dragItem;
  static PanelWindow dragSource;
+ public static bool BusyWithMouse(){
+  return dragItem!=null||(Control.MouseButtons!=MouseButtons.None&&Shelf.Panels.Concat(new[]{Shelf.Browser}).Any(p=>p!=null&&p.Alive&&(p.selecting||p.down>=0)));
+ }
  // A chat client can receive real CF_HDROP files. Never offer MOVE to a shell target.
  public static DataObject DragData(Entry[] entries,bool browser,out string key){
   var data=new DataObject();
@@ -991,6 +1263,7 @@ class PanelWindow:NativeWindow{
    files.Add(e.Full);
   }
   data.SetFileDropList(files);
+  ShellActions.AddDragFormats(data,files.Cast<string>().ToArray());
   data.SetData("Preferred DropEffect",false,new MemoryStream(BitConverter.GetBytes((int)DragDropEffects.Copy)));
   if(entries.Length==1&&DocumentPins.Editable(entries[0].Full)){
    try{key=OriginalDocument.Check(entries[0].Full);}catch(IOException){}catch(UnauthorizedAccessException){}
@@ -1070,6 +1343,17 @@ class PanelWindow:NativeWindow{
   DocumentPins.Associate(index,path,newOnly);Page=0;Shelf.RefreshView();LinkedFiles.Poll();
   Feedback.ShowNote(path==null?"已取消关联，原件未变":newOnly?"已开启，只显示今后新保存的文件":"已关联，将自动显示此目录的常用文件","",null);
  }
+ static void CopySavePath(string dir){
+  if(!Directory.Exists(dir))throw new IOException("保存目录已移动或无法访问，请重新选择。");
+  Clipboard.SetText(dir);
+  Feedback.ShowNote("路径已复制 · 在另存为窗口按 Alt+D、Ctrl+V、回车","",null,6500);
+ }
+ void SetDestination(string dir){
+  if(dir!=null&&MessageBox.Show("将此目录顶层最近修改的 100 个文件显示到「"+Group.Name+"」？\r\n\r\n"+dir+
+   "\r\n\r\n已有文件名也会显示。确认后复制路径，不修改微信或 Knock 设置，不影响下载关联。","另存为到此框",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+  DocumentPins.SaveDirectory(index,dir);Page=0;Shelf.RefreshView();LinkedFiles.Poll();
+  if(dir!=null)CopySavePath(dir);else Feedback.ShowNote("已取消保存目录，原件保留","",null);
+ }
  void CategoryActions(ContextMenuStrip menu){
   if(IsBrowser)return;
   Add(menu,"添加文件…",ChooseDocuments);
@@ -1078,6 +1362,20 @@ class PanelWindow:NativeWindow{
     if(dlg.ShowDialog()==DialogResult.OK)AddDocuments(new[]{dlg.SelectedPath});
    }
   });
+  var save=new ToolStripMenuItem("另存为到此框（微信 / Knock 等）");
+  var destination=LinkedFiles.Source(index+6);
+  if(destination!=null){
+   save.DropDownItems.Add("复制保存路径",null,delegate{Shelf.Guard(delegate{CopySavePath(destination);});});
+   save.DropDownItems.Add("打开保存目录",null,delegate{Shelf.Guard(delegate{Shelf.OpenExplorer(destination,false);});}).ToolTipText=destination;
+   save.DropDownItems.Add("取消保存目录（保留原件）",null,delegate{Shelf.Guard(delegate{SetDestination(null);});});
+   save.DropDownItems.Add(new ToolStripSeparator());
+  }
+  save.DropDownItems.Add(destination==null?"选择或新建保存目录…":"更换保存目录…",null,delegate{Shelf.Guard(delegate{
+   using(var dlg=new FolderBrowserDialog{Description="选择微信、Knock 等软件另存为的文件夹，可新建独立文件夹。保留原来的下载关联。",ShowNewFolderButton=true}){
+    if(dlg.ShowDialog()==DialogResult.OK)SetDestination(dlg.SelectedPath);
+   }
+  });});
+  menu.Items.Add(save);
   var linked=new ToolStripMenuItem("自动显示下载 / 保存的文件");
   var source=LinkedFiles.Source(index);
   if(source!=null){
@@ -1250,6 +1548,7 @@ class PanelWindow:NativeWindow{
    loading=false;
    if(e.Error==null){
     var next=(List<Entry>)e.Result;
+    if(!reload&&!loose&&target!=baseFolder)Recent.Record(target,true);
     if(reload && origin==null && notice.Length==0 && contents.Count==next.Count &&
      contents.Zip(next,(x,y)=>x.Full==y.Full&&x.Folder==y.Folder).All(equal=>equal))return;
     int saved;
@@ -1287,7 +1586,7 @@ class PanelWindow:NativeWindow{
    item.Enabled=path!=folderPath;item.ToolTipText=path;
    if(root)break;d=d.Parent;
   }
-  return menu;
+  return ShelfMenu.Style(menu);
  }
  void Ancestors(){
   ShowMenu(PathMenu());
@@ -1318,7 +1617,9 @@ class PanelWindow:NativeWindow{
     Box(g,new RectangleF(16,15,76,32),Color.FromArgb(26,Color.White),10);
     TextAt(g,"‹  返回",smallBold,accent,new Rectangle(16,13,76,34),false);
     var here=Loose?"未分类文件":folderPath==baseFolder?"全部桌面项目":Path.GetFileName(folderPath);
-    TextAt(g,here,Shelf.title,Color.White,new Rectangle(103,12,164,36),true);
+    TextAt(g,here,Shelf.title,Color.White,new Rectangle(103,12,108,36),true);
+    Box(g,new RectangleF(215,14,54,32),Color.FromArgb(hot==44?62:25,accent),9);
+    TextAt(g,"搜索",Shelf.small,accent,new Rectangle(215,13,54,34),false);
     NewButton(g,275,14,70,accent);
     TextAt(g,"资源管理器打开",Shelf.small,sub,new Rectangle(347,12,133,36),false);
     TextAt(g,"✕",Shelf.title,sub,new Rectangle(484,10,42,40),false);
@@ -1360,6 +1661,7 @@ class PanelWindow:NativeWindow{
   }
  }
  int BrowserHit(int x,int y){
+  if(y>=10&&y<48&&x>=214&&x<272)return 44;
   if(y>=10&&y<48&&x>=272&&x<347)return 37;
   if(y<53)return x<98?30:x>480?31:x>342?36:-1;
   if(y<89)return x<358?32:x<414?33:x<470?34:35;
@@ -1389,7 +1691,11 @@ class PanelWindow:NativeWindow{
  // A separate top-level tool window, kept behind ordinary programs. Never parent it
  // to the 24H2 desktop, which may not composite layered child windows.
  public void EnsureDesktop(IntPtr desktop){
-  if(!Alive||desktop==IntPtr.Zero)return;
+  if(Alive)AnchorWindow(Handle,desktop);
+ }
+ public void HidePanel(){if(Alive)ShowWindow(Handle,0);}
+ public static void AnchorWindow(IntPtr Handle,IntPtr desktop){
+  if(Handle==IntPtr.Zero||desktop==IntPtr.Zero)return;
   if(IsIconic(Handle)||!IsWindowVisible(Handle)){
    ShowWindow(Handle,4);
    SetWindowPos(Handle,new IntPtr(1),0,0,0,0,0x13);
@@ -1464,10 +1770,10 @@ class PanelWindow:NativeWindow{
     Box(g,new RectangleF(147,13,57,29),Color.FromArgb(hot==25?75:36,accent),8);
     TextAt(g,"原桌面",Shelf.small,accent,new Rectangle(147,12,57,30),false);
     NewButton(g,208,13,55,accent);
-    for(int j=0;j<3;j++){
-     int x=15+j*121;
-     Box(g,new RectangleF(x,198,114,28),Color.FromArgb(hot==40+j?66:24,accent),8);
-     TextAt(g,j==0?"全部桌面项目":j==1?"未分类  "+Shelf.Others.Count:"下载  ›",Shelf.small,accent,new Rectangle(x,197,114,30),false);
+    for(int j=0;j<5;j++){
+     int x=15+j*72;
+     Box(g,new RectangleF(x,198,68,28),Color.FromArgb(hot==(j>=3?42+j:40+j)?66:24,accent),8);
+     TextAt(g,j==0?"全部项目":j==1?"未分类":j==2?"下载":j==3?"最近打开":"原生图标",Shelf.small,accent,new Rectangle(x,197,68,30),false);
     }
    }
    else NewButton(g,173,13,58,accent,"添加");
@@ -1481,11 +1787,11 @@ class PanelWindow:NativeWindow{
    TextAt(g,(Page+1)+(index==0?"/":" / ")+Pages,Shelf.small,soft,new Rectangle(prev+7,9,next-prev-14,36),false);
    if(Group.Items.Count==0 && index!=0){
     Box(g,new RectangleF(29,75,330,125),Color.FromArgb(hot==38?28:12,accent),14);
-    bool inbox=LinkedFiles.Source(index)!=null;
+    bool inbox=(LinkedFiles.Source(index+6)??LinkedFiles.Source(index))!=null;
     TextAt(g,inbox?"已关联保存目录":"＋  添加文件",Shelf.title,accent,new Rectangle(29,87,330,37),false);
-    TextAt(g,inbox?Path.GetFileName(LinkedFiles.Source(index)):"文档、图片、视频、项目文件，可多选",Shelf.small,soft,new Rectangle(35,124,318,28),false);
+    TextAt(g,inbox?Path.GetFileName(LinkedFiles.Source(index+6)??LinkedFiles.Source(index)):"文档、图片、视频、项目文件，可多选",Shelf.small,soft,new Rectangle(35,124,318,28),false);
     Box(g,new RectangleF(92,158,205,32),Color.FromArgb(42,accent),10);
-    TextAt(g,inbox?(LinkedFiles.NewOnly(index)?"等待新文件 · 打开目录":"打开关联目录"):"只显示新下载  ›",Shelf.small,accent,new Rectangle(92,158,205,32),false);
+    TextAt(g,inbox?(LinkedFiles.Source(index+6)==null&&LinkedFiles.NewOnly(index)?"等待新文件 · 打开目录":"打开关联目录"):"只显示新下载  ›",Shelf.small,accent,new Rectangle(92,158,205,32),false);
    }
    for(int i=0;i<Per && Page*Per+i<Group.Items.Count;i++){
     var e=Group.Items[Page*Per+i];var r=Cell(i);bool hover=hot==i;
@@ -1522,7 +1828,7 @@ class PanelWindow:NativeWindow{
  int Hit(Point p){
   int x=(int)(p.X/scale),y=(int)(p.Y/scale);
   if(IsBrowser)return BrowserHit(x,y);
-  if(index==0&&y>=198&&y<227&&x>=17&&x<370)return x<133?40:x<254?41:42;
+  if(index==0&&y>=198&&y<227&&x>=15&&x<371)return x<85?40:x<157?41:x<229?42:x<301?45:46;
   if(index==0 && y<52)return x<145?20:x<206?25:x<265?37:x<290?21:x<314?22:x<354?24:23;
   if(y<52)return x<170?20:x<235?38:x<267?21:x<300?22:x<339?24:23;
   if(index!=0&&Group.Items.Count==0&&new Rectangle(92,158,205,32).Contains(x,y))return 43;
@@ -1558,13 +1864,14 @@ class PanelWindow:NativeWindow{
   string where=IsBrowser?"在当前目录新建":"在桌面新建";
   Add(menu,where+" Word 文档…",delegate{NewDocument(parent,".docx");});
   Add(menu,where+" Excel 工作簿…",delegate{NewDocument(parent,".xlsx");});
+  Add(menu,where+" PPT 演示文稿…",delegate{NewDocument(parent,".pptx");});
   Add(menu,where+" 文本文档…",delegate{NewDocument(parent,".txt");});
  }
  ContextMenuStrip NewMenu(){
   var menu=new ContextMenuStrip{Font=Shelf.small,ShowImageMargin=false};
   Add(menu,"新建文件夹…",delegate{NewFolder(IsBrowser?folderPath:Shelf.Desk);});
   OfficeActions(menu);
-  return menu;
+  return ShelfMenu.Style(menu);
  }
  void NewFolder(string parent){
   if(String.IsNullOrEmpty(parent))return;
@@ -1594,9 +1901,12 @@ class PanelWindow:NativeWindow{
   Feedback.ShowNote("已创建  "+Path.GetFileName(created),"打开",delegate{Shelf.OpenFolder(created);},3600);
  }
  void Click(int n){
+  if(n==44&&IsBrowser){FileFinder.Open(folderPath);return;}
+  if(n==46&&index==0){Shelf.SwitchIcons();return;}
+  if(n==45){FileFinder.Open(null);return;}
   if(n==42){Shelf.OpenFolder(LinkedFiles.Downloads());return;}
   if(n==43){
-   var path=LinkedFiles.Source(index);
+   var path=LinkedFiles.Source(index+6)??LinkedFiles.Source(index);
    if(path==null)Bind(LinkedFiles.Downloads(),true);else Shelf.OpenFolder(path);
    return;
   }
@@ -1636,6 +1946,23 @@ class PanelWindow:NativeWindow{
  static void Add(ContextMenuStrip menu,string text,Action act){
   menu.Items.Add(text,null,delegate{Shelf.Guard(act);});
  }
+ void WindowsMenu(Entry item,Point where){
+  string path=item==null?(IsBrowser?folderPath:Shelf.Desk):item.Full;
+  if(item!=null&&(item.Document||item.PinnedFolder)&&!DocumentPins.EnsureTarget(path))return;
+  if(!File.Exists(path)&&!Directory.Exists(path))throw new IOException("项目已移动或删除，请先刷新。");
+  try{
+   int count=item==null?ShellActions.Background(path,Handle,where,false):ShellActions.Show(path,Handle,where,false);
+   if(count<1){
+    Shelf.OpenExplorer(path,item!=null);
+    Feedback.ShowNote("已在资源管理器定位，请按 Shift+F10 查看系统菜单","",null,4200);
+   }
+  }catch(COMException){Shelf.OpenExplorer(path,item!=null);}
+  finally{Shelf.RefreshView();}
+ }
+ void Properties(Entry item){
+  if((item.Document||item.PinnedFolder)&&!DocumentPins.EnsureTarget(item.Full))return;
+  ShellActions.Properties(Handle,item.Full);
+ }
  ContextMenuStrip BuildMenu(int n){
   var menu=new ContextMenuStrip{Font=Shelf.small,ShowImageMargin=false,Padding=new Padding(4)};
   var item=At(n);lastFile="";
@@ -1670,14 +1997,14 @@ class PanelWindow:NativeWindow{
     }
     var location=Cursor.Position;
     menu.Items.Add(new ToolStripSeparator());
-    Add(menu,"Windows 右键菜单…（操作原件）",delegate{
-      if((item.Document||item.PinnedFolder)&&!DocumentPins.EnsureTarget(item.Full))return;
-      if(ShellActions.Show(item.Full,Handle,location,false)<1)Shelf.OpenExplorer(item.Full,true);
-      Shelf.RefreshView();
-    });
+    Add(menu,ShellActions.NeedsExplorer(item.Full)?"Windows 右键菜单…（转到资源管理器）":"Windows 右键菜单…（操作原件）",delegate{WindowsMenu(item,location);});
+    Add(menu,"属性  Alt+Enter",delegate{Properties(item);});
    }
    menu.Items.Add(new ToolStripSeparator());
-  }else{ClearSelection();}
+  }else{
+   ClearSelection();var location=Cursor.Position;
+   Add(menu,IsBrowser?"Windows 当前目录菜单…":"Windows 桌面目录菜单…",delegate{WindowsMenu(null,location);});
+  }
   Add(menu,IsBrowser?"粘贴文件副本…  Ctrl+V":"粘贴为分类入口  Ctrl+V",Paste);
   if(index==0||IsBrowser){
    var parent=IsBrowser?folderPath:Shelf.Desk;
@@ -1695,10 +2022,12 @@ class PanelWindow:NativeWindow{
   }
   Add(menu,"刷新分类区",Shelf.RefreshView);
   menu.Items.Add(new ToolStripSeparator());
+  Add(menu,"显示原生图标（保留程序坞）",Shelf.SwitchIcons);
   Add(menu,"切回 Windows 原桌面",Shelf.Stop);
-  return menu;
+  return ShelfMenu.Style(menu);
  }
  void Menu(int n){
+  if((Control.ModifierKeys&Keys.Shift)!=0){WindowsMenu(At(n),Cursor.Position);return;}
   ShowMenu(BuildMenu(n));
  }
  static ContextMenuStrip activeMenu;
@@ -1781,7 +2110,19 @@ class PanelWindow:NativeWindow{
   task.RunWorkerAsync();
  }
  void KeyAction(Keys keys){
+  if(keys==(Keys.Control|Keys.F)){if(IsBrowser)FileFinder.Open(folderPath);else Shelf.Search(false);return;}
+  if(keys==(Keys.Control|Keys.H)){FileFinder.Open(null);return;}
   var selected=Items.Where(e=>selection.Contains(e.Full)).ToArray();
+  if(keys==Keys.F5){Shelf.RefreshView();return;}
+  if(keys==(Keys.Control|Keys.Shift|Keys.C)&&selected.Length>0){
+   Clipboard.SetText(String.Join(Environment.NewLine,selected.Select(e=>"\""+e.Full+"\"")));
+   Feedback.ShowNote("已复制 "+selected.Length+" 个路径","",null,1900);return;
+  }
+  if(keys==(Keys.Alt|Keys.Enter)&&selected.Length==1){Properties(selected[0]);return;}
+  if(keys==(Keys.Shift|Keys.F10)||keys==Keys.Apps){
+   if(selected.Length>1){Feedback.ShowNote("多个项目请在原生图标模式中操作","",null);return;}
+   WindowsMenu(selected.FirstOrDefault(),Cursor.Position);return;
+  }
   if(keys==Keys.Escape){if(selection.Count==0&&IsBrowser)Shelf.CloseBrowser();else{ClearSelection();Draw();}}
   else if(keys==Keys.PageDown||keys==Keys.PageUp)Flip(keys==Keys.PageDown?1:-1);
   else if(keys==Keys.Back&&IsBrowser)Up();
@@ -1808,6 +2149,9 @@ class PanelWindow:NativeWindow{
    case 0x10:Shelf.Stop();return;
    // Take keyboard focus only on an explicit mouse click. No global shortcuts.
    case 0x21:m.Result=(IntPtr)1;return;
+   case 0x104:
+    if(m.WParam.ToInt32()!=(int)Keys.Enter&&m.WParam.ToInt32()!=(int)Keys.F10)break;
+    goto case 0x100;
    case 0x100:
     if(GetForegroundWindow()==Handle&&activeMenu==null&&((m.LParam.ToInt64()>>30)&1)==0){
      Keys keys=(Keys)m.WParam.ToInt32()|Control.ModifierKeys;
@@ -1917,8 +2261,22 @@ static class DesktopMode {
    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced","HideIcons",0),1);
  }
  static bool Restore(){return UserHidden()||ShowList(true);}
+ public static void Native(bool show){
+  if(!changed||ending||UserHidden()){
+   if(show)throw new IOException("请先在 Windows 桌面右键 → 查看 → 显示桌面图标。");
+   return;
+  }
+  missing=0;
+  if(!ShowList(show))throw new IOException("桌面图标暂时不可用，请稍后重试。");
+ }
  public static void Maintain(IntPtr desktop){
   if(!changed||ending)return;
+  if(Shelf.ShowingIcons){
+   var icons=ListView(desktop);
+   if(icons!=IntPtr.Zero&&Shown(icons)){missing=0;return;}
+   if(++missing>4)Shelf.Guard(Shelf.BackToGroups);
+   return;
+  }
   var list=ListView(desktop);
   if(list!=IntPtr.Zero&&!Shown(list)){missing=0;return;}
   if(++missing>10){leave.Set();return;}
@@ -2195,13 +2553,68 @@ static class ShellActions {
   IntPtr result;if(DesktopMode.Fn<Forward>(extra,7)(extra,msg.Msg,msg.WParam,msg.LParam,out result)!=0)return false;
   msg.Result=result;return true;
  }
+ [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+ static extern bool SHObjectProperties(IntPtr owner,uint kind,string path,string page);
+ [DllImport("shell32.dll")]static extern uint ILGetSize(IntPtr pidl);
+ // Offer the Explorer CIDA alongside CF_HDROP. An empty parent PIDL means desktop.
+ public static void AddDragFormats(DataObject data,string[] paths){
+  if(paths.Length==0||paths.Length>256)return;
+  var parts=new List<byte[]>{new byte[2]};
+  foreach(string path in paths){
+   IntPtr item;
+   if(SHParseDisplayName(path,IntPtr.Zero,out item,0,IntPtr.Zero)<0||item==IntPtr.Zero)return;
+   try{
+    uint size=ILGetSize(item);if(size<2||size>65536)return;
+    var bytes=new byte[size];Marshal.Copy(item,bytes,0,bytes.Length);parts.Add(bytes);
+   }finally{Marshal.FreeCoTaskMem(item);}
+  }
+  using(var output=new MemoryStream())
+  using(var writer=new BinaryWriter(output)){
+   writer.Write(paths.Length);
+   int start=4*(parts.Count+1);
+   foreach(var part in parts){writer.Write(start);start+=part.Length;}
+   foreach(var part in parts)writer.Write(part);
+   data.SetData("Shell IDList Array",false,new MemoryStream(output.ToArray()));
+  }
+ }
+ // This extension crashed the native test host on teardown (0xc0000409).
+ // Leave the registration untouched and delegate affected file verbs to Explorer.
+ public static bool NeedsExplorer(string path){
+  if(Directory.Exists(path)&&Directory.GetParent(path)!=null)return false;
+  try{
+   using(var handler=Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"CLSID\{ADEA1FEC-5832-4B19-9B1D-C6EF361BD85D}\InprocServer32")){
+    return handler!=null&&Convert.ToString(handler.GetValue("")).IndexOf("context_menu_ext.dll",StringComparison.OrdinalIgnoreCase)>=0;
+   }
+  }catch(System.Security.SecurityException){return true;}
+  catch(UnauthorizedAccessException){return true;}
+ }
+ public static void Properties(IntPtr owner,string path){
+  if(NeedsExplorer(path)){
+   Shelf.OpenExplorer(path,true);Feedback.ShowNote("已在资源管理器定位，请按 Alt+Enter 查看属性","",null,4000);return;
+  }
+  if(!SHObjectProperties(owner,2,path,null))Shelf.OpenExplorer(path,true);
+ }
+ delegate int Bind(IntPtr self,IntPtr child,IntPtr context,ref Guid iid,out IntPtr result);
+ delegate int ViewObject(IntPtr self,IntPtr owner,ref Guid iid,out IntPtr result);
  public static int Show(string path,IntPtr owner,Point pos,bool checkOnly){
+  if(NeedsExplorer(path))return 0;
+  return ShowCore(path,owner,pos,checkOnly,false);
+ }
+ public static int Background(string path,IntPtr owner,Point pos,bool checkOnly){
+  return ShowCore(path,owner,pos,checkOnly,true);
+ }
+ static int ShowCore(string path,IntPtr owner,Point pos,bool checkOnly,bool background){
   IntPtr pidl=IntPtr.Zero,parent=IntPtr.Zero,cm=IntPtr.Zero,menu=IntPtr.Zero,child;
   try{
    Guid sf=new Guid("000214E6-0000-0000-C000-000000000046"),ctx=new Guid("000214E4-0000-0000-C000-000000000046"),ctx3=new Guid("BCFCE0A0-EC17-11D0-8D10-00A0C90F2719");
    DesktopMode.Ok(SHParseDisplayName(path,IntPtr.Zero,out pidl,0,IntPtr.Zero));
    DesktopMode.Ok(SHBindToParent(pidl,ref sf,out parent,out child));
-   DesktopMode.Ok(DesktopMode.Fn<GetUI>(parent,10)(parent,owner,1,ref child,ref ctx,IntPtr.Zero,out cm));
+   if(background){
+    IntPtr folder;
+    DesktopMode.Ok(DesktopMode.Fn<Bind>(parent,5)(parent,child,IntPtr.Zero,ref sf,out folder));
+    try{DesktopMode.Ok(DesktopMode.Fn<ViewObject>(folder,8)(folder,owner,ref ctx,out cm));}
+    finally{if(folder!=IntPtr.Zero)Marshal.Release(folder);}
+   }else DesktopMode.Ok(DesktopMode.Fn<GetUI>(parent,10)(parent,owner,1,ref child,ref ctx,IntPtr.Zero,out cm));
    menu=CreatePopupMenu();
    DesktopMode.Ok(DesktopMode.Fn<Query>(cm,3)(cm,menu,0,1,0x6fff,0));
    int count=GetMenuItemCount(menu);

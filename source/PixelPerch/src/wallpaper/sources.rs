@@ -34,11 +34,12 @@ pub enum Section {
     Minimal,
     Today,
     Photos,
+    Direct,
 }
 
 /// Every section with its name in config.toml and on its chip (English:
 /// `tr` where shown).
-pub const SECTIONS: [(Section, &str, &str); 9] = [
+pub const SECTIONS: [(Section, &str, &str); 10] = [
     (Section::Calm, "calm", k!("Calm")),
     (Section::Anime, "anime", k!("Anime")),
     (Section::Ghibli, "ghibli", k!("Ghibli")),
@@ -48,6 +49,7 @@ pub const SECTIONS: [(Section, &str, &str); 9] = [
     (Section::Minimal, "minimal", k!("Minimal")),
     (Section::Today, "today", k!("Today")),
     (Section::Photos, "photos", k!("Photos")),
+    (Section::Direct, "direct", k!("Direct Bing")),
 ];
 
 impl Section {
@@ -70,13 +72,13 @@ impl Section {
             Section::Space => Some(("100", "space -women")),
             Section::City => Some(("100", "cityscape -women")),
             Section::Minimal => Some(("100", "minimalism -women")),
-            Section::Today | Section::Photos => None,
+            Section::Today | Section::Photos | Section::Direct => None,
         }
     }
 
     /// Whether the list can change within a day.
     pub fn changes_any_time(self) -> bool {
-        self == Section::Today
+        matches!(self, Section::Today | Section::Direct)
     }
 }
 
@@ -90,7 +92,7 @@ pub struct Picture {
 /// Only plain names: an id becomes part of a path and of an address.
 fn safe_id(id: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-    let known = ["OHR.", "wh-", "ps-"].iter().any(|p| id.starts_with(p));
+    let known = ["OHR.", "wh-", "ps-", "direct-OHR.", "china-OHR."].iter().any(|p| id.starts_with(p));
     known && id.len() <= 120 && id.chars().all(plain) && !id.contains("..")
 }
 
@@ -169,6 +171,19 @@ fn wallhaven_search(kind: &str, query: &str, page: i64, size: (u32, u32)) -> Str
 /// Day `day`'s pictures of a section, today's own first. Empty when the
 /// service gave none.
 pub fn fetch(net: &Net, section: Section, day: i64, size: (u32, u32)) -> windows::core::Result<Vec<Picture>> {
+    if section == Section::Direct {
+        // Independent deadlines: a slow host must not exhaust both attempts.
+        let mut client = Net::direct()?;
+        for (host, prefix) in [(BING, "direct-"), ("https://cn.bing.com", "china-")] {
+            client.limit(4);
+            let url = format!("{host}/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN");
+            if let Ok(Some(json)) = client.json(&url) {
+                let cards = direct_cards(&json, prefix);
+                if !cards.is_empty() { return Ok(cards); }
+            }
+        }
+        return Ok(Vec::new());
+    }
     if let Some((kind, query)) = section.search() {
         let ask = |page| Ok::<_, windows::core::Error>(net.json(&wallhaven_search(kind, query, page, size))?.as_ref().map(parse_wallhaven));
         let (page, mut round) = page_of(day, DAYS);
@@ -202,6 +217,15 @@ pub fn fetch(net: &Net, section: Section, day: i64, size: (u32, u32)) -> windows
     Ok(once_each(all))
 }
 
+fn direct_cards(json: &Value, prefix: &str) -> Vec<Picture> {
+    once_each(parse_bing(json).into_iter().filter(|pic| pic.id.starts_with("OHR."))
+        .filter_map(|pic| picture(format!("{prefix}{}", pic.id), &pic.title)).collect())
+}
+
+pub fn is_direct(id: &str) -> bool {
+    id.starts_with("direct-OHR.") || id.starts_with("china-OHR.")
+}
+
 /// Where a picture is, at about this size (Wallhaven has the full one only)
 /// or as a small card.
 pub fn address(id: &str, (w, h): (u32, u32), small: bool) -> Option<String> {
@@ -209,6 +233,11 @@ pub fn address(id: &str, (w, h): (u32, u32), small: bool) -> Option<String> {
         return None;
     }
     let (w, h) = if small { THUMB } else { (w, h) };
+    if is_direct(id) {
+        let (prefix, name) = id.split_once('-')?;
+        let host = if prefix == "china" { "https://cn.bing.com" } else { BING };
+        return Some(format!("{host}/th?id={name}_UHD.jpg&w={w}&h={h}&rs=1&c=4"));
+    }
     if let Some(rest) = id.strip_prefix("wh-") {
         let (name, ext) = rest.split_once('-')?;
         let folder = name.get(..2)?;
@@ -327,6 +356,19 @@ mod tests {
         assert!(!is_picture(&j));
         j.resize(5000, 0);
         assert!(is_picture(&j) && !is_picture(&[b'<'; 5000]));
+    }
+
+    #[test]
+    fn direct_cards_have_distinct_safe_ids_and_fixed_hosts() {
+        let j = json!({"images":[{"urlbase":"/th?id=OHR.View_1"},{"urlbase":"/th?id=OHR.View_1"},
+            {"urlbase":"/th?id=OHR.bad/../a"},{"urlbase":"/th?id=wh-abc-jpg"}]});
+        let got = direct_cards(&j, "direct-");
+        assert_eq!(got.len(), 1);
+        assert_eq!(id_of_file(&file_name(&got[0].id, HD)), Some("direct-OHR.View_1"));
+        assert!(address(&got[0].id, HD, true).unwrap().starts_with("https://www.bing.com/th?id=OHR.View_1_UHD.jpg&w=320"));
+        assert!(address("china-OHR.View_1", HD, false).unwrap().starts_with("https://cn.bing.com/th?id=OHR.View_1_UHD.jpg&w=1920"));
+        assert!(address("direct-OHR.foo&x=1", HD, false).is_none());
+        assert!(!is_direct("OHR.View_1"));
     }
 
     #[test]

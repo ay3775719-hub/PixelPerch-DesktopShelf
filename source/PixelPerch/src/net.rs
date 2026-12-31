@@ -44,7 +44,19 @@ macro_rules! wait_http {
 
 impl Net {
     pub fn new() -> Result<Net> {
+        Self::create(false)
+    }
+
+    // Explicit opt-in for the Direct wallpaper chip. Leave all other clients alone.
+    pub fn direct() -> Result<Net> {
+        Self::create(true)
+    }
+
+    fn create(direct: bool) -> Result<Net> {
         let filter = HttpBaseProtocolFilter::new()?;
+        if direct {
+            filter.SetUseProxy(false)?;
+        }
         filter.SetAllowUI(false)?;
         // Windows' own unpacking fails on the weather service's compressed
         // answers (0x80072F8F: decoding failed), so plain ones are asked for.

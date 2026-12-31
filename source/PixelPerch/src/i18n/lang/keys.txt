@@ -147,6 +147,7 @@ Delete it?
 Delete settings and history too
 Desktop PCs only
 Device Manager
+Direct Bing
 Disconnect
 Disconnected
 Disk Management
@@ -421,6 +422,7 @@ Off: the Windows key still opens Start
 Office couldn't be started
 Office couldn't convert that file
 Office took too long
+Offline scene
 Older days go at the next start or the next day
 On
 On GitHub, every hour; they are installed when you say so
@@ -428,6 +430,7 @@ On the closed island, between the cover and the bars
 On the island, 10 minutes before each one starts
 On the left, under “Settings for my calendars”, pick a calendar.
 One moment
+Online list unavailable. Try offline scenes
 Only icons on the buttons
 Only open apps
 Only read: PixelPerch never changes your calendar.
@@ -494,6 +497,7 @@ Power and battery
 Power plans
 Press Enter to save
 Preview files with Space
+Previews unavailable. Offline scenes available
 Printers and scanners
 Privacy and security
 Programs and Features
@@ -580,6 +584,7 @@ Sleep
 Snow
 Solid when closed
 Some files are still in use: {}
+Some previews failed. Retry
 Song title on the closed island
 Sound
 Sound devices

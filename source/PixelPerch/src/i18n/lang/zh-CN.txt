@@ -846,6 +846,7 @@ Keep closed-island lyrics visible instead of shrinking to a thin line	灵动岛�
 Stay visible on notifications	有通知时保持显示
 With Auto-hide on: keep the dock out while an app has an unread notification or flashes	开启自动隐藏时：只要应用有未读通知或正在闪烁，就保持程序坞可见
 Offline scene	离线风景
-Online list unavailable. Try offline scenes	在线列表暂不可用，可选离线风景
+Online list unavailable. Try offline scenes	列表不可用，试试「直连」或离线风景
 Previews unavailable. Offline scenes available	预览下载失败，可选离线风景
 Some previews failed. Retry	部分预览下载失败，可以重试
+Direct Bing	直连必应

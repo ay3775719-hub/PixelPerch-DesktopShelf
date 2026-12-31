@@ -352,7 +352,7 @@ impl WallPanel {
                 shelf.looked = Some((now_ms(), Day::today().number(), r.is_ok()));
                 if *s == self.section {
                     self.trouble = r.clone().err().map(|e| {
-                        if e == super::OFFLINE { "Online list unavailable. Try offline scenes".to_string() } else { e }
+                        if e == super::OFFLINE && *s != Section::Direct { k!("Online list unavailable. Try offline scenes").to_string() } else { e }
                     });
                 }
             }

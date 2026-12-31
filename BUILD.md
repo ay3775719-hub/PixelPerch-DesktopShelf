@@ -5,7 +5,7 @@
 ```powershell
 New-Item -ItemType Directory -Path out -Force | Out-Null
 $cs = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $cs /nologo /optimize+ /platform:x64 /target:winexe /win32manifest:source\DesktopShelf\shelf.manifest /out:out\DesktopShelf.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.IO.Compression.dll source\DesktopShelf\DesktopShelf.cs
+& $cs /nologo /optimize+ /platform:x64 /target:winexe /resource:source\DesktopShelf\Blank.pptx,DesktopShelf.Blank.pptx /win32manifest:source\DesktopShelf\shelf.manifest /out:out\DesktopShelf.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.IO.Compression.dll source\DesktopShelf\DesktopShelf.cs
 if ($LASTEXITCODE) { throw 'DesktopShelf build failed' }
 & $cs /nologo /optimize+ /target:winexe /platform:x64 /out:out\检查更新.exe /r:System.Windows.Forms.dll /r:System.IO.Compression.dll source\PortableUpdate.cs
 if ($LASTEXITCODE) { throw 'Updater build failed' }

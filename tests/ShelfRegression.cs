@@ -1,4 +1,4 @@
-// Run beside DesktopShelf.exe in an isolated build folder. Do not start the desktop shell.
+﻿// Run beside DesktopShelf.exe in an isolated build folder. Do not start the desktop shell.
 using System;
 using System.Drawing;
 using System.IO;
@@ -96,6 +96,7 @@ class ShelfRegression {
    var data=Drag(Entries(2),false,out key);
    var effects=(DragDropEffects)Call(Panel,"Effects",data);
    receiver.Deliver(data,effects);
+   Check(ShellPaths(data).SequenceEqual(receiver.Files),"Explorer PIDLs and HDROP agree for one file");
    Check(receiver.Files.SequenceEqual(new[]{renamed})&&File.ReadAllText(renamed)=="original","receiver reads document path through CF_HDROP");
    Check((effects&DragDropEffects.Move)==0&&data.GetDataPresent("DesktopShelf.RecycleDocument.v2"),"no move offered, protected bin marker present");
    Check(!(bool)Call(Panel,"ConfirmBin",DragDropEffects.Copy,key,false)&&!(bool)Call(Panel,"ConfirmBin",DragDropEffects.Link,key,false)&&
@@ -108,6 +109,7 @@ class ShelfRegression {
   using(var receiver=new Receiver()){
    var data=Drag(Entries(3),false,out key);
    receiver.Deliver(data,(DragDropEffects)Call(Panel,"Effects",data));
+   Check(ShellPaths(data).SequenceEqual(receiver.Files),"Explorer PIDLs and HDROP agree for multiple files");
    Check(receiver.Files.SequenceEqual(files)&&key==""&&!data.GetDataPresent("DesktopShelf.RecycleDocument.v2"),"multi-file export, no recycle signal");
   }
   var card=Card(3);
@@ -133,10 +135,11 @@ class ShelfRegression {
   var newDir=dir+"B";Directory.Move(dir,newDir);Reload();
   Check(Paths(4)[0]==newDir&&Directory.Exists(newDir),"folder follows external rename");
   var top=Card(0);
-  Check((int)Call(top,"Hit",new Point(80,210))==40&&(int)Call(top,"Hit",new Point(180,210))==41&&(int)Call(top,"Hit",new Point(310,210))==42,"desktop and loose file controls");
+  Check((int)Call(top,"Hit",new Point(80,210))==40&&(int)Call(top,"Hit",new Point(125,210))==41&&(int)Call(top,"Hit",new Point(198,210))==42,"desktop and loose file controls");
   string loose=Path.Combine(desk,"样品 图片.jpg");File.WriteAllText(loose,"photo");Pin(5,src);
   var browser=Activator.CreateInstance(Panel,new object[]{6,IntPtr.Zero,new Rectangle(-22000,-22000,542,756),1f});Set(browser,"Loose",true);
   try{
+   Check((int)Call(browser,"Hit",new Point(241,28))==44,"folder search button");
    Call(browser,"Navigate",desk,false,null);Wait(browser);
    var data=(IList)Get(browser,"contents");
    Check(data.Count==1&&(string)Get(data[0],"Full")==loose,"unclassified excludes folders and pins");
@@ -191,7 +194,104 @@ class ShelfRegression {
   Call(Pins,"Associate",3,incoming,false);Reload();poll();
   Check(Paths(3).SequenceEqual(new[]{oldFile}),"explicit existing-file option includes prior documents");
   Call(Pins,"Associate",3,null,false);Reload();
+  Check((int)Call(top,"Hit",new Point(261,210))==45&&(int)Call(top,"Hit",new Point(335,210))==46,"history and native icon buttons");
+  using(var menu=(ContextMenuStrip)Call(top,"BuildMenu",-1)){
+   var labels=menu.Items.Cast<ToolStripItem>().Select(x=>x.Text).ToArray();
+   Check(labels.Any(x=>x.Contains("原生图标"))&&labels.Any(x=>x.Contains("桌面目录菜单"))&&labels.Any(x=>x.Contains("PPT")),"native and new file menus");
+   Check(SystemInformation.HighContrast||menu.BackColor.GetBrightness()<.4f,"theme respects high contrast");
+  }
+  string inbound=Directory.CreateDirectory(Path.Combine(root,"另存为")).FullName;
+  var fromChat=Path.Combine(inbound,"会议 记录.pdf");
+  var fromKnock=Path.Combine(inbound,"Knock 表格.xlsx");
+  File.WriteAllText(fromChat,"original");File.SetCreationTimeUtc(fromChat,DateTime.UtcNow.AddDays(-2));
+  Call(Pins,"Associate",3,incoming,false);Call(Pins,"SaveDirectory",3,inbound);Reload();poll();
+  Check(Paths(3).Contains(oldFile)&&Paths(3).Contains(fromChat),"chat save and browser download coexist, preserved creation time");
+  File.WriteAllText(fromKnock+".tmp","copy");poll();
+  Check(!Paths(3).Contains(fromKnock+".tmp"),"incomplete chat download hidden");
+  File.Move(fromKnock+".tmp",fromKnock);poll();
+  Check(Paths(3).Contains(fromKnock),"finished Knock-style save appears after rename");
+  Check(Refused(()=>Call(Pins,"SaveDirectory",1,inbound))&&Refused(()=>Call(Pins,"SaveDirectory",3,incoming)),"save folder association conflicts blocked");
+  Check((string)Call(links,"Source",9)==inbound,"save directory survives reload");
+  Call(Pins,"SaveDirectory",3,null);Reload();poll();
+  Check(Paths(3).Contains(oldFile)&&!Paths(3).Contains(fromChat)&&File.ReadAllText(fromChat)=="original","removing chat source keeps downloads and originals");
+  Call(Pins,"Associate",3,null,false);Reload();
+  // Loading third-party Explorer extensions is opt-in; run this separately from deterministic tests.
+  if(Environment.GetEnvironmentVariable("SHELF_TEST_SHELL")=="1"){
+   var shell=App.GetType("ShellActions");
+  Check((int)Call(shell,"Background",incoming,IntPtr.Zero,Point.Empty,true)>0,"Explorer background context commands available");
+  var isolated=(bool)Call(shell,"NeedsExplorer",txt);
+  int items=(int)Call(shell,"Show",txt,IntPtr.Zero,Point.Empty,true);
+  Check(isolated?items==0:items>0,isolated?"incompatible file extension routed to Explorer":"Explorer file context commands available");
+  }
+  var create=App.GetType("NewFolderDialog");
+  string slides=(string)Call(create,"CreateItem",newDir,"计划.PPTX",".pptx");
+  Check(Path.GetFileName(slides)=="计划.pptx"&&File.ReadAllBytes(slides).Take(2).SequenceEqual(new byte[]{80,75}),"create real PPTX with a single extension");
+  Check(Refused(()=>Call(create,"CreateItem",newDir,"计划",".pptx"))&&Refused(()=>Call(create,"CreateItem",newDir,"../越界",".pptx")),"PPTX collision and invalid names refused");
+  Check(File.ReadAllBytes(slides).SequenceEqual(ReadTemplate()),"PPTX equals embedded template");
+  var find=App.GetType("FileFinder");var recent=App.GetType("Recent");
+  Func<string,string,bool,IList> search=(path,q,deep)=>(IList)Get(Call(find,"FindPaths",path,q,deep,System.Threading.CancellationToken.None),"Rows");
+  Check(search(incoming,".PDF",true).Count==3&&search(incoming,".pdf",false).Count==2,"recursive and shallow search");
+  Check(search(incoming,"  ",true).Count==0&&search(incoming,"*?",true).Count==0,"blank and literal queries");
+  Check(search(incoming,"nest",true).Count==1&&search(incoming,"private",true).Count==1,"folder and nested file match");
+  Check(search(newDir,"计划",true).Count==1,"Unicode filename match");
+  File.SetAttributes(any,FileAttributes.Hidden);
+  Check(search(incoming,"asset",true).Count==0,"skip hidden matches");File.SetAttributes(any,FileAttributes.Normal);
+  Check((int)Get(Call(find,"FindPaths",Path.Combine(root,"gone"),"x",true,System.Threading.CancellationToken.None),"Skipped")==1,"missing directory handled");
+  bool cancelled=false;
+  try{Call(find,"FindPaths",incoming,".pdf",true,new System.Threading.CancellationToken(true));}
+  catch(TargetInvocationException ex){cancelled=ex.InnerException is OperationCanceledException;}
+  Check(cancelled,"cancel pending scan");
+  var wide=Directory.CreateDirectory(Path.Combine(root,"many")).FullName;
+  for(int i=0;i<501;i++)File.WriteAllText(Path.Combine(wide,"limit"+i+".txt"),"");
+  var limited=Call(find,"FindPaths",wide,"limit",true,System.Threading.CancellationToken.None);
+  Check(((IList)Get(limited,"Rows")).Count==500&&(bool)Get(limited,"Limited"),"large result cap signaled");
+  Call(recent,"Clear");Call(recent,"Record",received,false);Call(recent,"Record",incoming,true);Call(recent,"Record",received,false);Call(recent,"Record",any,false);
+  Check(((string[])Call(recent,"ListPaths")).SequenceEqual(new[]{received,incoming}),"history is ordered, deduplicated and skips unsupported types");
+  Check(search(null,"",false).Count==2&&search(null,"pdf",false).Count==1,"filter recent files and folders");
+  File.Move(received,tmp);
+  Check(search(null,"",false).Count==1,"skip stale history paths");
+  File.WriteAllText(received,"unrelated");
+  Check(search(null,"",false).Count==1,"history refuses replaced files");
+  File.Delete(received);File.Move(tmp,received);
+  for(int i=0;i<50;i++)Call(recent,"Record",Path.Combine(wide,"limit"+i+".txt"),false);
+  Check(((string[])Call(recent,"ListPaths")).Length==40,"history limit");
+  Call(recent,"Clear");Check(search(null,"",false).Count==0&&File.Exists(received),"clearing history preserves files");
+  using(var form=(Form)Activator.CreateInstance(find,Flags,null,new object[]{incoming},null)){
+   form.StartPosition=FormStartPosition.Manual;form.Location=new Point(-22000,-22000);form.ShowInTaskbar=false;
+   var input=(TextBox)Get(form,"input");var list=(ListBox)Get(form,"list");
+   form.Show();input.Text="pdf";Call(form,"BeginSearch");input.Text="pri";input.Text="private";
+   var until=DateTime.Now.AddSeconds(5);
+   while(list.Items.Count!=1&&DateTime.Now<until){Application.DoEvents();System.Threading.Thread.Sleep(10);}
+   Check(list.Items.Count==1&&list.Items[0].ToString()=="private.pdf","debounce ignores stale results");
+   var chosen=(string)Get(list.Items[0],"Path");
+   File.Move(chosen,chosen+".moved");File.WriteAllText(chosen,"replacement");
+   Call(form,"Choose",false);
+   Check(list.Items.Count==0&&form.Visible,"never open a replaced search hit");
+   form.Close();
+  }
   for(int i=0;i<6;i++)using(var bmp=(Bitmap)Call(Card(i),"Render"))Check(bmp.Width==388&&bmp.Height==238,"render panel "+i);
+ }
+ [DllImport("kernel32.dll")]static extern IntPtr GlobalLock(IntPtr handle);
+ [DllImport("kernel32.dll")]static extern bool GlobalUnlock(IntPtr handle);
+ [DllImport("shell32.dll",CharSet=CharSet.Unicode)]static extern bool SHGetPathFromIDList(IntPtr id,StringBuilder name);
+ static string[] ShellPaths(DataObject data){
+  var obj=(System.Runtime.InteropServices.ComTypes.IDataObject)data;
+  var fmt=new FORMATETC{cfFormat=unchecked((short)DataFormats.GetFormat("Shell IDList Array").Id),dwAspect=DVASPECT.DVASPECT_CONTENT,lindex=-1,tymed=TYMED.TYMED_HGLOBAL};
+  STGMEDIUM storage;obj.GetData(ref fmt,out storage);
+  var memory=GlobalLock(storage.unionmember);
+  try{
+   int count=Marshal.ReadInt32(memory);
+   if(count<=0||count>256||Marshal.ReadInt16(memory,Marshal.ReadInt32(memory,4))!=0)throw new Exception("bad CIDA");
+   return Enumerable.Range(0,count).Select(i=>{
+    var name=new StringBuilder(1024);
+    if(!SHGetPathFromIDList(IntPtr.Add(memory,Marshal.ReadInt32(memory,8+4*i)),name))throw new Exception("bad file");
+    return name.ToString();
+   }).ToArray();
+  }finally{GlobalUnlock(storage.unionmember);ReleaseStgMedium(ref storage);}
+ }
+ static byte[] ReadTemplate(){
+  using(var stream=App.GetManifestResourceStream("DesktopShelf.Blank.pptx"))
+  using(var mem=new MemoryStream()){stream.CopyTo(mem);return mem.ToArray();}
  }
  [STAThread]static int Main(){
   var temp=Path.GetFullPath(Path.GetTempPath());

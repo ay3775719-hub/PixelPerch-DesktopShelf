@@ -252,6 +252,12 @@ fn tidy(slots: &[Slot]) {
 
 fn fetched(net: &Net, id: &str, size: (u32, u32), small: bool) -> Result<Vec<u8>, String> {
     let url = sources::address(id, size, small).ok_or(OFFLINE)?;
+    let mut direct;
+    let net = if sources::is_direct(id) {
+        direct = Net::direct().map_err(|_| OFFLINE.to_string())?;
+        direct.limit(if small { 5 } else { 35 });
+        &direct
+    } else { net };
     let got = net.bytes(&url).map_err(|e| {
         log::debug(&format!("wallpaper download failed: {:#010x}", e.code().0));
         OFFLINE.to_string()
@@ -658,6 +664,21 @@ mod tests {
         assert_eq!(asked.get(), 4);
         assert!(!settled(|s| all_show(s, new), || vec![slot("")], Duration::from_millis(60)));
         assert!(!all_show(&[], new));
+    }
+
+    #[test]
+    #[ignore]
+    fn direct_wallpaper_probe() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let net = Net::direct().unwrap();
+        let cards = sources::fetch(&net, Section::Direct, Day::today().number(), screen_size()).unwrap();
+        println!("Direct Bing: {} pictures", cards.len());
+        let card = cards.first().expect("direct list");
+        for (size, small) in [(THUMB, true), (screen_size(), false)] {
+            let bytes = fetched(&net, &card.id, size, small).unwrap();
+            assert!(decode_pixels(&bytes, size.0).is_ok());
+            println!("Decoded {} bytes, preview={small}", bytes.len());
+        }
     }
 
     #[test]
