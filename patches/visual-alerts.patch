@@ -1,0 +1,427 @@
+diff --git a/src/taskbar/alerts.rs b/src/taskbar/alerts.rs
+new file mode 100644
+index 0000000..1a5083f
+--- /dev/null
++++ b/src/taskbar/alerts.rs
+@@ -0,0 +1,96 @@
++//! Private in-memory visual signals. No notification listener, text, or screenshots.
++use std::time::{Instant, Duration};
++use std::hash::{DefaultHasher,Hash,Hasher};
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) struct Picture { id:u64, red:u16, blank:bool }
++impl Picture {
++    // 16x16 PBGRA. Count a compact red mark on the right, not a whole red logo.
++    pub fn sample(data:&[u8])->Option<Self> {
++        if data.len()!=1024 {return None}
++        let mut hash=DefaultHasher::new();
++        data.hash(&mut hash);
++        let mut red=0;
++        let mut opaque=0;
++        for (n,p) in data.chunks_exact(4).enumerate(){
++            if p[3]<110 {continue}
++            opaque+=1;
++            if n%16>=9 && !(6..10).contains(&(n/16)) && p[2]>=145 &&
++                p[2].saturating_sub(p[0].max(p[1]))>60 {red+=1}
++        }
++        Some(Self{id:hash.finish(),red,blank:opaque<5})
++    }
++}
++
++pub(super) fn chat(path:&str)->bool{
++    let name=path.rsplit(['\\','/']).next().unwrap_or("");
++    ["weixin.exe","wechat.exe","qq.exe","qqnt.exe","tim.exe","wxwork.exe","wecom.exe",
++     "dingtalk.exe","dingtalkapp.exe","feishu.exe","lark.exe","telegram.exe","discord.exe",
++     "teams.exe","ms-teams.exe","slack.exe","whatsapp.exe","wework.exe"]
++        .iter().any(|s|name.eq_ignore_ascii_case(s))
++}
++#[derive(Default)]
++pub(super) struct Signal {
++    base:Option<Picture>,
++    last:Option<Picture>,
++    change:Option<Instant>,
++    began:Option<Instant>,
++    mute:Option<Instant>,
++}
++impl Signal {
++    pub fn clear(&mut self,now:Instant){
++        self.began=None;
++        self.mute=Some(now);
++    }
++    pub fn lit(&self)->bool {self.began.is_some()}
++    pub fn hold(&self,now:Instant)->bool{
++        self.began.is_some_and(|at|now.duration_since(at)<Duration::from_secs(10))
++    }
++    pub fn expire(&mut self,now:Instant)->bool{
++        if self.began.is_some_and(|at|now.duration_since(at)>=Duration::from_secs(120)){
++            self.clear(now);
++            return true
++        }
++        false
++    }
++    pub fn observe(&mut self,image:Picture, messenger:bool, front:bool, now:Instant){
++        if self.last==Some(image){return}
++        let Some(base)=self.base else{
++            self.base=Some(image);self.last=Some(image);return
++        };
++        let fast=self.change.is_some_and(|at|now.duration_since(at)<Duration::from_millis(1800));
++        self.change=Some(now);
++        self.last=Some(image);
++        if front || self.mute.is_some_and(|at|now.duration_since(at)<Duration::from_secs(3)){
++            self.clear(now);
++            if !image.blank && image.red<=base.red {self.base=Some(image);}
++            return
++        }
++        let new_mark=image.red>=base.red+5 && image.red<=51;
++        if image==base && !fast {self.began=None;return}
++        // A chat client can swap its icon for an avatar, a transparent frame, or a red dot.
++        // For unrelated apps require a new red corner, never a generic animation.
++        if new_mark || (messenger && (image!=base || fast)) {
++            self.began.get_or_insert(now);
++        } else if !messenger && !new_mark {
++            self.began=None;
++        }
++    }
++}
++#[cfg(test)]
++mod tests{
++    use super::*;
++    fn pic(n:u8)->Picture{
++        let mut pixels=[0u8;1024];
++        for p in pixels.chunks_exact_mut(4){p.copy_from_slice(&[n,80,25,255])}
++        if n==2 {for x in 11..15{for y in 1..5{let k=(16*y+x)*4;pixels[k..k+4].copy_from_slice(&[0,0,250,255])}}}
++        Picture::sample(&pixels).unwrap()
++    }
++    #[test] fn startup_and_repeat(){let mut s=Signal::default();for _ in 0..3{s.observe(pic(2),true,false,Instant::now());assert!(!s.lit())}}
++    #[test] fn blink(){let mut s=Signal::default();let t=Instant::now();s.observe(pic(0),true,false,t);s.observe(pic(1),true,false,t);s.observe(pic(0),true,false,t);assert!(s.lit() && s.hold(t));assert!(!s.hold(t+Duration::from_secs(11)));assert!(s.expire(t+Duration::from_secs(121)));assert!(!s.lit());}
++    #[test] fn red_corner(){let mut s=Signal::default();for i in [0,1,2,0]{s.observe(pic(i),false,false,Instant::now());assert_eq!(s.lit(),i==2)}}
++    #[test] fn cleared_when_seen(){let mut s=Signal::default();let t=Instant::now();s.observe(pic(0),true,false,t);s.observe(pic(1),true,false,t);s.clear(t);s.observe(pic(0),true,false,t);assert!(!s.lit());s.observe(pic(2),true,false,t+Duration::from_secs(4));assert!(s.lit())}
++    #[test] fn ignores_front(){let mut s=Signal::default();for i in [0,2,1,2]{s.observe(pic(i),true,true,Instant::now());assert!(!s.lit())}}
++    #[test] fn malformed(){assert!(Picture::sample(&[]).is_none());assert!(Picture::sample(&[255u8;1023]).is_none())}
++    #[test] fn names(){assert!(chat("C:/apps/Weixin.exe"));assert!(chat("QQ.EXE"));assert!(chat("Feishu.exe"));assert!(!chat("notqq.exe"));}
++}
+diff --git a/src/taskbar/bar.rs b/src/taskbar/bar.rs
+index a8eef8e..c167ab0 100644
+--- a/src/taskbar/bar.rs
++++ b/src/taskbar/bar.rs
+@@ -229,6 +229,8 @@ pub struct BarScene {
+     pub bin: Option<TaskCell>,
+     /// The tray icons kept on the dock (a missing picture leaves a gap).
+     pub tray: Vec<Option<ID2D1Bitmap1>>,
++    pub tray_alerts: Vec<bool>,
++    pub more_alert: bool,
+     /// The "^" button when icons are kept off the dock: whether its
+     /// flyout is open.
+     pub chevron: Option<bool>,
+@@ -996,11 +998,13 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
+     }
+     if let (Some(cell), Some(open)) = (parts.chevron, scene.chevron) {
+         p.icon(chevron_glyph(side, open), cell, CHEVRON * look.icons, theme.text);
++        if scene.more_alert {alert_dot(p,centred(cell,TRAY_ICON*look.icons));}
+     }
+-    for (cell, bmp) in parts.tray.iter().zip(&scene.tray) {
++    for (k,(cell, bmp)) in parts.tray.iter().zip(&scene.tray).enumerate() {
+         if let Some(bmp) = bmp {
+             p.crisp_image(bmp, centred(*cell, TRAY_ICON * look.icons));
+         }
++        if scene.tray_alerts.get(k)==Some(&true) {alert_dot(p,centred(*cell,TRAY_ICON*look.icons));}
+     }
+     if let (Some(cell), Some(m)) = (parts.mic, scene.mic) {
+         let (glyph, color) = mic_look(m, scene.accent, theme);
+@@ -1044,6 +1048,13 @@ fn desktop_mark(cell: RectF, side: Side) -> RectF {
+     }
+ }
+ 
++fn alert_dot(p:&mut Painter,icon:RectF){
++    let x=icon.x+icon.w-1.0;
++    let y=icon.y+1.0;
++    p.round_rect(RectF{x:x-5.4,y:y-5.4,w:10.8,h:10.8},5.4,Rgba(32,32,38,232));
++    p.round_rect(RectF{x:x-4.0,y:y-4.0,w:8.0,h:8.0},4.0,Rgba(255,63,76,255));
++}
++
+ /// One app's button: its background when in front or flashing, its icon
+ /// (or a plain app glyph), and the running pill.
+ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
+@@ -1070,6 +1081,8 @@ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
+         let r = badge_rect(icon, p.text_width(n, &st));
+         p.round_rect(r, BADGE_H / 2.0, BADGE_COLOR);
+         p.text(n, r, &st);
++    } else if t.flashing {
++        alert_dot(p,icon);
+     }
+     if t.running {
+         let c = if t.active { accent } else { theme.subtext };
+@@ -1418,6 +1431,26 @@ mod tests {
+         assert_eq!(chevron_glyph(Side::Right, false), left);
+     }
+ 
++    #[test]
++    fn alert_pixels_are_drawn_offscreen() {
++        use crate::ui::painter::shot;
++        let dev=shot::device();
++        let parts=layout_dock(48.0,1200.0,false,Contents{tasks:1,tray:1,chevron:true,..Contents::default()},BUTTON_W);
++        let theme=Theme::default();
++        let look=Look{theme:&theme,side:Side::Bottom,lens:Lens::default(),hair:0.5,icons:1.0,radius:DOCK_RADIUS};
++        for index in 0..4 {
++            let mut scene=sample_scene();
++            scene.tasks[0].flashing=index==1;
++            scene.tray_alerts=vec![index==2];
++            scene.more_alert=index==3;
++            let data=shot::drawn(&dev,(1200,48),1.0,(0,0),Rgba(30,31,32,255),|p|{
++                paint(p,&parts,RectF{x:0.0,y:0.0,w:parts.len,h:48.0},&scene,&look)
++            });
++            let red=data.chunks_exact(4).filter(|px|px[2]>245 && px[0]<85 && px[1]<72).count();
++            if index==0 {assert_eq!(red,0)} else {assert!(red>22,"{index} pixels={red}")}
++        }
++    }
++
+     fn sample_scene() -> BarScene {
+         BarScene {
+             clock: Some(("16:00".into(), "17/12/2026".into())),
+@@ -1425,7 +1458,7 @@ mod tests {
+             mic: Some(Mic { muted: false, in_use: false }),
+             lang: Some(super::super::lang::LangLabel { lang: "ZHO".into(), region: "CN".into() }),
+             battery: Some((80, true)), net: Some(Net::Wired), net_rates: Some((1.0, 2.0)),
+-            sound: Some(Sound::of(0.5, false)), quick: true, tray: vec![None], chevron: Some(false),
++            sound: Some(Sound::of(0.5, false)), quick: true, tray: vec![None], tray_alerts:vec![], more_alert:false, chevron: Some(false),
+             desktop: true, desktop_line: true, highlight: true,
+             tasks: vec![TaskCell { icon: None, large: None, running: true, active: false, flashing: false, badge: None }],
+             bin: Some(TaskCell { icon: None, large: None, running: false, active: false, flashing: false, badge: None }),
+@@ -1681,6 +1714,7 @@ mod tests {
+                 quick: false,
+                 tasks,
+                 bin: Some(app(p, '\u{E74D}', Rgba(0x64, 0x74, 0x8B, 0xFF), (false, false), None)),
++                tray_alerts:vec![], more_alert:false,
+                 tray: if compare.is_some() { vec![Some(shot::app_icon(p, 32, '\u{E753}', Rgba(0x64, 0x74, 0x8B, 0xFF)))] } else { Vec::new() },
+                 chevron: Some(false),
+                 desktop: true,
+diff --git a/src/taskbar/buttons.rs b/src/taskbar/buttons.rs
+index 8778f71..389355b 100644
+--- a/src/taskbar/buttons.rs
++++ b/src/taskbar/buttons.rs
+@@ -431,7 +431,7 @@ impl Host {
+                 badge: badges::label(unread),
+                 running: !g.windows.is_empty(),
+                 active: active.is_some_and(|a| g.windows.contains(&a)),
+-                flashing: g.flashing,
++                flashing: g.flashing || (self.cfg.show_on_notification && self.icon_alert(g)),
+             });
+         }
+         out
+diff --git a/src/taskbar/icons.rs b/src/taskbar/icons.rs
+index b966e77..23cb656 100644
+--- a/src/taskbar/icons.rs
++++ b/src/taskbar/icons.rs
+@@ -120,7 +120,7 @@ fn set_icon(hwnd: isize) -> Option<usize> {
+ }
+ 
+ /// An icon's pixels, `px` square (PBGRA).
+-fn hicon_pixels(icon: HICON, px: i32) -> Result<Vec<u8>> {
++pub(super) fn hicon_pixels(icon: HICON, px: i32) -> Result<Vec<u8>> {
+     let side = px.max(1) as u32;
+     unsafe {
+         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+diff --git a/src/taskbar/mod.rs b/src/taskbar/mod.rs
+index 457a7fd..5147a50 100644
+--- a/src/taskbar/mod.rs
++++ b/src/taskbar/mod.rs
+@@ -44,6 +44,7 @@ pub mod tasks;
+ mod tip;
+ pub mod tray;
+ mod traybar;
++mod alerts;
+ mod tuck;
+ pub mod watchdog;
+ pub mod winwatch;
+@@ -820,6 +821,7 @@ impl Host {
+     fn on_tray_changed(&mut self) {
+         let was = self.mic_button();
+         self.refresh_tray();
++        self.sync_alerts();
+         self.refresh_overflow();
+         if self.mic_button() != was {
+             // On every screen's dock.
+@@ -1015,6 +1017,8 @@ impl Host {
+             tasks,
+             bin,
+             tray,
++            tray_alerts: self.tray_view.shown.iter().map(|ic| self.tray_view.lit(ic.id)).collect(),
++            more_alert: self.tray_view.more.iter().any(|ic|self.tray_view.lit(ic.id)),
+             chevron,
+             desktop: self.cfg.desktop,
+             desktop_line: self.cfg.desktop_line,
+@@ -1404,6 +1408,9 @@ impl Host {
+                 }
+                 self.read_if_new(&ShellEvent::Activated(w));
+                 self.update_tasks(|t| t.set_active(w));
++                if let Some(app) = w.and_then(|h| self.tasks.window(h)) {
++                    self.tray_view.seen(&app.exe);
++                }
+                 self.saw_active();
+                 self.sync_alerts();
+                 self.redraw_all();
+@@ -1554,6 +1561,7 @@ impl Host {
+             WM_TIMER if wp.0 == TIMER_DEAD => self.on_dead_timer(hwnd),
+             // The clock looks for layouts added or removed each minute.
+             WM_TIMER if wp.0 == TIMER_LANG_WATCH => {
++                self.expire_icon_alerts();
+                 // An input method changes its mode without a word.
+                 if lang::current_hkl() != self.lang_of || (self.cfg.ime && lang::types_with_ime(self.lang_of as u16)) {
+                     self.refresh_lang();
+diff --git a/src/taskbar/traybar.rs b/src/taskbar/traybar.rs
+index fe32de1..e0bad95 100644
+--- a/src/taskbar/traybar.rs
++++ b/src/taskbar/traybar.rs
+@@ -4,6 +4,8 @@
+ 
+ use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
++use std::time::Instant;
++use super::alerts::{Signal, Picture, chat};
+ 
+ use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+@@ -29,6 +31,9 @@ use crate::i18n::tr;
+ /// What the dock knows of the tray between redraws.
+ #[derive(Default)]
+ pub(super) struct TrayView {
++    // Keep only a reference to the last icon, its visual fingerprint and timers.
++    signals: HashMap<TrayId,(Option<Arc<OwnedIcon>>,Signal)>,
++    held: bool,
+     /// On the dock, and under "^", in the order apps added them.
+     pub shown: Vec<Icon>,
+     pub more: Vec<Icon>,
+@@ -101,7 +106,66 @@ fn point(lp: LPARAM) -> (i32, i32) {
+     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
+ }
+ 
++impl TrayView {
++    pub(super) fn lit(&self,id:TrayId)->bool {
++        self.signals.get(&id).is_some_and(|(_,s)|s.lit())
++    }
++    pub(super) fn for_app(&self,app:&str)->bool {
++        !app.is_empty() && self.shown.iter().chain(&self.more)
++            .any(|ic|self.lit(ic.id) && app.eq_ignore_ascii_case(&ic.exe))
++    }
++    pub(super) fn hold(&self)->bool {self.held}
++    pub(super) fn seen(&mut self,app:&str){
++        if app.is_empty(){return}
++        let now=Instant::now();
++        for ic in self.shown.iter().chain(&self.more) {
++            if app.eq_ignore_ascii_case(&ic.exe) && let Some((_,s))=self.signals.get_mut(&ic.id){
++                s.clear(now);
++            }
++        }
++        self.held=self.signals.values().any(|(_,s)|s.hold(now));
++    }
++    fn observe(&mut self,front:&str) {
++        let now=Instant::now();
++        self.signals.retain(|id,_|self.shown.iter().chain(&self.more).any(|ic| ic.id==*id));
++        for ic in self.shown.iter().chain(&self.more) {
++            if ic.exe.is_empty() || sign_page(ic.id).is_some(){continue}
++            let (last,s)=self.signals.entry(ic.id).or_default();
++            if match (&*last,&ic.icon) {
++                (Some(old),Some(new))=>Arc::ptr_eq(old,new),
++                (None,None)=>true,
++                _=>false,
++            } {continue}
++            *last=ic.icon.clone();
++            let image=match &ic.icon {
++                Some(icon)=>icons::hicon_pixels(icon.handle(),16).ok().and_then(|b|Picture::sample(&b)),
++                None=>Picture::sample(&[0;1024]),
++            };
++            if let Some(image)=image {
++                s.observe(image,chat(&ic.exe),ic.exe.eq_ignore_ascii_case(front),now);
++            }
++        }
++        self.held=self.signals.values().any(|(_,s)|s.hold(now));
++    }
++}
++
+ impl Host {
++    pub(super) fn expire_icon_alerts(&mut self){
++        let now=Instant::now();
++        let view=&mut self.tray_view;
++        let mut changed=false;
++        for (_,s) in view.signals.values_mut(){changed |= s.expire(now);}
++        let held=view.signals.values().any(|(_,s)|s.hold(now));
++        if held!=view.held || changed {
++            view.held=held;
++            self.sync_alerts();
++            self.redraw_all();
++        }
++    }
++    pub(super) fn icon_alert(&self,g:&super::tasks::Group)->bool{
++        g.windows.iter().any(|h|self.tasks.window(*h).is_some_and(|w|self.tray_view.for_app(&w.exe)))
++    }
++
+     /// Tray icon `from`, on the dock or (`in_more`) in the "^" flyout,
+     /// dragged to where icon `to` is.
+     pub(super) fn move_tray_icon(&mut self, in_more: bool, from: usize, to: usize) {
+@@ -172,6 +236,9 @@ impl Host {
+             self.tray_view.shown.retain(|i| !is_mic_sign(i.id));
+         }
+         let view = &mut self.tray_view;
++        let front=self.tasks.active().and_then(|h|self.tasks.window(h)).map_or("",|w|w.exe.as_str());
++        if self.cfg.show_on_notification {view.observe(front);}
++        else {view.signals.clear();view.held=false;}
+         // Pictures of icons that changed or went are forgotten.
+         let live: HashSet<(TrayId, isize)> = all.iter().filter_map(|i| Some((i.id, i.icon.as_ref()?.handle().0 as isize))).collect();
+         view.bitmaps.retain(|(id, h, ..), _| live.contains(&(*id, *h)));
+@@ -269,6 +336,11 @@ impl Host {
+         self.publish_tray_rects_for(Some(i));
+         let silent = self.tray.as_ref().is_some_and(|t| t.is_silent(icon.id));
+         if click != TrayClick::Right {
++            if self.tray_view.lit(icon.id){
++                self.tray_view.seen(&icon.exe);
++                self.sync_alerts();
++                self.redraw_all();
++            }
+             super::winwatch::expect_app(super::tray::wide_handle(icon.hwnd));
+         }
+         if !post_click(icon, click, cursor()) {
+@@ -548,6 +620,31 @@ fn hides_windows_mic(dock_mic: bool, own_button: bool) -> bool {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn alert_signal_from_windows_icon_in_overflow() {
++        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW,CopyIcon,IDI_APPLICATION,IDI_INFORMATION};
++        use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
++        let com=unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.is_ok();
++        let picture=|id| Some(Arc::new(OwnedIcon::new(unsafe{CopyIcon(LoadIconW(None,id).unwrap()).unwrap()})));
++        let mut v=TrayView::default();
++        let exe="C:/QA/Weixin.exe";
++        let id=TrayId::Window(7777,77);
++        v.more.push(Icon{id,hwnd:7777,uid:77,callback:1,icon:picture(IDI_APPLICATION),
++            tip:String::new(),hidden:false,version:4,exe:exe.into()});
++        v.observe("");
++        assert!(!v.hold() && !v.lit(id));
++        v.more[0].icon=picture(IDI_INFORMATION);
++        v.observe("");
++        assert!(v.hold() && v.for_app(exe) && v.lit(id));
++        assert!(!v.for_app("C:/QA/other.exe"));
++        v.seen(exe);
++        assert!(!v.hold() && !v.lit(id));
++        v.more.clear();
++        v.observe("");
++        assert!(v.signals.is_empty());
++        if com {unsafe{CoUninitialize()}}
++    }
++
+     #[test]
+     fn the_speaker_tip_says_the_level_or_muted() {
+         assert_eq!(sound_words(Some((0.45, false))), "Volume 45%");
+diff --git a/src/taskbar/tuck.rs b/src/taskbar/tuck.rs
+index a9928a8..8eba045 100644
+--- a/src/taskbar/tuck.rs
++++ b/src/taskbar/tuck.rs
+@@ -275,7 +275,7 @@ impl Host {
+         if !self.cfg.show_on_notification {
+             return false;
+         }
+-        self.bar_groups(i)
++        (self.bar_has_tray(i) && self.tray_view.hold()) || self.bar_groups(i)
+             .iter()
+             .any(|g| g.flashing || self.badges.count(&self.app_ids(g)) > 0)
+     }

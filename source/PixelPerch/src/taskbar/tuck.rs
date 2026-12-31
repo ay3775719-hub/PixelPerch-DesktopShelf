@@ -275,7 +275,7 @@ impl Host {
         if !self.cfg.show_on_notification {
             return false;
         }
-        self.bar_groups(i)
+        (self.bar_has_tray(i) && self.tray_view.hold()) || self.bar_groups(i)
             .iter()
             .any(|g| g.flashing || self.badges.count(&self.app_ids(g)) > 0)
     }

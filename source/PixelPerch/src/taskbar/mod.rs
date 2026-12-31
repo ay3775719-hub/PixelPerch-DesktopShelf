@@ -44,6 +44,7 @@ pub mod tasks;
 mod tip;
 pub mod tray;
 mod traybar;
+mod alerts;
 mod tuck;
 pub mod watchdog;
 pub mod winwatch;
@@ -820,6 +821,7 @@ impl Host {
     fn on_tray_changed(&mut self) {
         let was = self.mic_button();
         self.refresh_tray();
+        self.sync_alerts();
         self.refresh_overflow();
         if self.mic_button() != was {
             // On every screen's dock.
@@ -1015,6 +1017,8 @@ impl Host {
             tasks,
             bin,
             tray,
+            tray_alerts: self.tray_view.shown.iter().map(|ic| self.tray_view.lit(ic.id)).collect(),
+            more_alert: self.tray_view.more.iter().any(|ic|self.tray_view.lit(ic.id)),
             chevron,
             desktop: self.cfg.desktop,
             desktop_line: self.cfg.desktop_line,
@@ -1404,6 +1408,9 @@ impl Host {
                 }
                 self.read_if_new(&ShellEvent::Activated(w));
                 self.update_tasks(|t| t.set_active(w));
+                if let Some(app) = w.and_then(|h| self.tasks.window(h)) {
+                    self.tray_view.seen(&app.exe);
+                }
                 self.saw_active();
                 self.sync_alerts();
                 self.redraw_all();
@@ -1554,6 +1561,7 @@ impl Host {
             WM_TIMER if wp.0 == TIMER_DEAD => self.on_dead_timer(hwnd),
             // The clock looks for layouts added or removed each minute.
             WM_TIMER if wp.0 == TIMER_LANG_WATCH => {
+                self.expire_icon_alerts();
                 // An input method changes its mode without a word.
                 if lang::current_hkl() != self.lang_of || (self.cfg.ime && lang::types_with_ime(self.lang_of as u16)) {
                     self.refresh_lang();

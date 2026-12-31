@@ -431,7 +431,7 @@ impl Host {
                 badge: badges::label(unread),
                 running: !g.windows.is_empty(),
                 active: active.is_some_and(|a| g.windows.contains(&a)),
-                flashing: g.flashing,
+                flashing: g.flashing || (self.cfg.show_on_notification && self.icon_alert(g)),
             });
         }
         out

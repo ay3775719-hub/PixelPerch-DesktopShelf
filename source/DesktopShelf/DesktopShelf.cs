@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 using System.Diagnostics;
@@ -212,6 +212,7 @@ static class Shelf {
     }
     var refresh=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\DesktopShelf.Refresh.1");
     try{
+    DesktopMode.Listen();
     Feedback.ShowNote("正在切换到玻璃桌面…","取消",DesktopMode.Cancel,0);
     if(DesktopMode.Cancelled())return 0;
     Load(true);
@@ -239,6 +240,7 @@ static class Shelf {
      if(!Glass.IsUp()){if(++gone>5){Stop();return;}}else gone=0;
      if(refresh.WaitOne(0)) {Setup();Reload();}
      var desk=PanelWindow.FindDesktop();
+     DesktopMode.Maintain(desk);
      foreach(var panel in Panels)panel.EnsureDesktop(desk);
      if(Browser!=null)Browser.EnsureDesktop(desk);
      if(ticks%16!=0)return;
@@ -752,7 +754,7 @@ static class DesktopMode {
  static IntPtr QI(IntPtr obj,string id){
   Guid g=new Guid(id);IntPtr result;Ok(Marshal.QueryInterface(obj,ref g,out result));return result;
  }
- public static bool Icons(bool? display){
+ static bool RecoverLegacyIcons(){
   Ok(OleInitialize(IntPtr.Zero));
   var refs=new Stack<IntPtr>();
   try{
@@ -768,15 +770,71 @@ static class DesktopMode {
    Ok(Fn<View>(browser,15)(browser,out v));refs.Push(v);
    var folder=QI(v,"1AF3A467-214F-4298-908E-06B03E0B39F9");refs.Push(folder);
    uint f;var read=Fn<Flags>(folder,25);Ok(read(folder,out f));
-   if(display.HasValue && ((f&4096)==0)!=display.Value){
-    Ok(Fn<SetFlags>(folder,24)(folder,4096,display.Value?0u:4096u));Ok(read(folder,out f));
+   if((f&4096)!=0){
+    Ok(Fn<SetFlags>(folder,24)(folder,4096,0u));Ok(read(folder,out f));
    }
    return (f&4096)==0;
   }finally{foreach(var obj in refs)if(obj!=IntPtr.Zero)Marshal.Release(obj);OleUninitialize();}
  }
  const string Key=@"Local\DesktopShelf.OriginalDesktop.3";
  static EventWaitHandle leave;
- static bool changed;
+ static bool changed,ending;
+ static int missing;
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern IntPtr FindWindowEx(IntPtr parent,IntPtr child,string cls,string name);
+ [DllImport("user32.dll")]static extern bool ShowWindowAsync(IntPtr window,int cmd);
+ [DllImport("user32.dll")]static extern int GetWindowLongW(IntPtr window,int index);
+ [DllImport("kernel32.dll")]static extern bool SetProcessShutdownParameters(uint priority,uint flags);
+ // Only touch Explorer's desktop list, never a folder window. Do not set FWF_NOICONS:
+ // that property survives sign-out even when all our processes are gone.
+ static IntPtr ListView(IntPtr desktop){
+  if(desktop==IntPtr.Zero)return IntPtr.Zero;
+  var view=FindWindowEx(desktop,IntPtr.Zero,"SHELLDLL_DefView",null);
+  return view==IntPtr.Zero?IntPtr.Zero:FindWindowEx(view,IntPtr.Zero,"SysListView32",null);
+ }
+ static bool Shown(IntPtr list){return (GetWindowLongW(list,-16)&0x10000000)!=0;}
+ static bool ShowList(bool show){
+  var list=ListView(PanelWindow.FindDesktop());
+  if(list==IntPtr.Zero)return false;
+  // Always enqueue restoration, even if an earlier hide is still in the queue.
+  if(show||Shown(list))ShowWindowAsync(list,show?8:0);
+  for(int i=0;i<20 && Shown(list)!=show;i++)Thread.Sleep(20);
+  return Shown(list)==show && list==ListView(PanelWindow.FindDesktop());
+ }
+ static bool UserHidden(){
+  return Object.Equals(Microsoft.Win32.Registry.GetValue(
+   @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced","HideIcons",0),1);
+ }
+ static bool Restore(){return UserHidden()||ShowList(true);}
+ public static void Maintain(IntPtr desktop){
+  if(!changed||ending)return;
+  var list=ListView(desktop);
+  if(list!=IntPtr.Zero&&!Shown(list)){missing=0;return;}
+  if(++missing>10){leave.Set();return;}
+  if(list!=IntPtr.Zero)ShowWindowAsync(list,0);
+ }
+ // Receive normal logoff and shutdown before the dock or Explorer go away.
+ // If shutdown is cancelled we intentionally stay on the usable Windows desktop.
+ sealed class SessionWindow:NativeWindow {
+  public SessionWindow(){CreateHandle(new CreateParams{Caption="DesktopShelf.Session",Style=0,ExStyle=0x80});}
+  protected override void WndProc(ref Message m){
+   if(m.Msg==0x11 || (m.Msg==0x16 && m.WParam!=IntPtr.Zero)){
+    if(!ending){
+     ending=true;
+     leave.Set();
+     End();
+     try{Glass.Stop(false);}catch{}
+    }
+    m.Result=m.Msg==0x11?new IntPtr(1):IntPtr.Zero;return;
+   }
+   base.WndProc(ref m);
+  }
+ }
+ static SessionWindow session;
+ public static void Listen(){
+  SetProcessShutdownParameters(0x380,0);
+  session=new SessionWindow();
+  if(session.Handle==IntPtr.Zero)throw new Exception("无法建立注销恢复窗口。");
+ }
  // The request channel must exist before scanning shortcuts or starting PixelPerch.
  public static bool Prepare(bool toggle){
   bool first;
@@ -796,14 +854,19 @@ static class DesktopMode {
   using(var ev=new EventWaitHandle(false,EventResetMode.ManualReset,Key,out first)){
    ev.Set();
    // A concurrently launched process may still be initialising the CLR.
-   if(first){Icons(true);Thread.Sleep(650);}
+   if(first){
+    if(UserHidden())RecoverLegacyIcons();
+    ShowList(true);
+    Thread.Sleep(650);
+    Glass.RecoverLeftover();
+   }
   }
  }
  public static void Cancel(){leave.Set();Feedback.ShowNote("正在返回 Windows 原桌面…","",null,0);}
  public static bool Exiting(){return leave!=null && leave.WaitOne(0);}
  public static bool Cancelled(){Application.DoEvents();return Exiting();}
  public static void Begin(){
-  if(!Icons(null))Icons(true);
+  if(UserHidden())return; // Respect a deliberately hidden Windows desktop.
   string ready=Key+"."+Guid.NewGuid().ToString("N");
   using(var ok=new EventWaitHandle(false,EventResetMode.AutoReset,ready)){
    using(var p=Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--guard "+Process.GetCurrentProcess().Id+" "+ready){UseShellExecute=false,CreateNoWindow=true})){
@@ -812,7 +875,7 @@ static class DesktopMode {
   }
   if(Exiting())return;
   changed=true;
-  if(Icons(false))throw new Exception("无法切换桌面图标");
+  if(!ShowList(false))throw new Exception("无法切换桌面图标");
  }
  public static int Watch(string[] args){
   using(var p=Process.GetProcessById(int.Parse(args[1]))){
@@ -825,7 +888,7 @@ static class DesktopMode {
      using(var m=new Mutex(false,@"Local\DesktopShelf.Categories.1")){
       bool mine=false;try{mine=m.WaitOne(0);}catch(AbandonedMutexException){mine=true;}
       if(!mine)return 0;
-      try{Glass.Stop(true);if(Icons(true))return 0; }finally{m.ReleaseMutex();}
+      try{Glass.Stop(true);if(Restore())return 0; }finally{m.ReleaseMutex();}
      }
     }catch{}
     Thread.Sleep(350);
@@ -833,7 +896,7 @@ static class DesktopMode {
   }
   return 1;
  }
- public static void End(){if(changed)try{Icons(true);}catch{} // Keep the event until process exit so repeated requests during teardown coalesce.
+ public static void End(){if(changed){changed=false;try{Restore();}catch{}} // Keep the event until process exit so repeated requests during teardown coalesce.
  }
 }
 static class Cleanup {
@@ -971,6 +1034,14 @@ static class Glass {
   }
   owned=Ours(FindWindow(Overlay,null));
   if(!owned||FindWindow("PixelPerchBar",null)==IntPtr.Zero)throw new Exception("玻璃程序坞未启用，请先检查 PixelPerch 的任务栏设置。");
+ }
+ // Explicit --original also works after a shutdown interrupted the dock cleanup.
+ public static void RecoverLeftover(){
+  var dir=Path.GetDirectoryName(AppPath);
+  if(!File.Exists(AppPath)||!File.Exists(Path.Combine(dir,"data","taskbar-hidden.txt"))||IsUp())return;
+  if(Process.GetProcessesByName("pixelperch").Length!=0)return;
+  using(var p=Process.Start(new ProcessStartInfo(AppPath,"--watchdog "+Process.GetCurrentProcess().Id){
+   UseShellExecute=false,WorkingDirectory=dir,CreateNoWindow=true})){}
  }
  public static void Stop(bool forceCheck){
   if(!owned&&!forceCheck)return;

@@ -4,6 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
+use super::alerts::{Signal, Picture, chat};
 
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -29,6 +31,9 @@ use crate::i18n::tr;
 /// What the dock knows of the tray between redraws.
 #[derive(Default)]
 pub(super) struct TrayView {
+    // Keep only a reference to the last icon, its visual fingerprint and timers.
+    signals: HashMap<TrayId,(Option<Arc<OwnedIcon>>,Signal)>,
+    held: bool,
     /// On the dock, and under "^", in the order apps added them.
     pub shown: Vec<Icon>,
     pub more: Vec<Icon>,
@@ -101,7 +106,66 @@ fn point(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
+impl TrayView {
+    pub(super) fn lit(&self,id:TrayId)->bool {
+        self.signals.get(&id).is_some_and(|(_,s)|s.lit())
+    }
+    pub(super) fn for_app(&self,app:&str)->bool {
+        !app.is_empty() && self.shown.iter().chain(&self.more)
+            .any(|ic|self.lit(ic.id) && app.eq_ignore_ascii_case(&ic.exe))
+    }
+    pub(super) fn hold(&self)->bool {self.held}
+    pub(super) fn seen(&mut self,app:&str){
+        if app.is_empty(){return}
+        let now=Instant::now();
+        for ic in self.shown.iter().chain(&self.more) {
+            if app.eq_ignore_ascii_case(&ic.exe) && let Some((_,s))=self.signals.get_mut(&ic.id){
+                s.clear(now);
+            }
+        }
+        self.held=self.signals.values().any(|(_,s)|s.hold(now));
+    }
+    fn observe(&mut self,front:&str) {
+        let now=Instant::now();
+        self.signals.retain(|id,_|self.shown.iter().chain(&self.more).any(|ic| ic.id==*id));
+        for ic in self.shown.iter().chain(&self.more) {
+            if ic.exe.is_empty() || sign_page(ic.id).is_some(){continue}
+            let (last,s)=self.signals.entry(ic.id).or_default();
+            if match (&*last,&ic.icon) {
+                (Some(old),Some(new))=>Arc::ptr_eq(old,new),
+                (None,None)=>true,
+                _=>false,
+            } {continue}
+            *last=ic.icon.clone();
+            let image=match &ic.icon {
+                Some(icon)=>icons::hicon_pixels(icon.handle(),16).ok().and_then(|b|Picture::sample(&b)),
+                None=>Picture::sample(&[0;1024]),
+            };
+            if let Some(image)=image {
+                s.observe(image,chat(&ic.exe),ic.exe.eq_ignore_ascii_case(front),now);
+            }
+        }
+        self.held=self.signals.values().any(|(_,s)|s.hold(now));
+    }
+}
+
 impl Host {
+    pub(super) fn expire_icon_alerts(&mut self){
+        let now=Instant::now();
+        let view=&mut self.tray_view;
+        let mut changed=false;
+        for (_,s) in view.signals.values_mut(){changed |= s.expire(now);}
+        let held=view.signals.values().any(|(_,s)|s.hold(now));
+        if held!=view.held || changed {
+            view.held=held;
+            self.sync_alerts();
+            self.redraw_all();
+        }
+    }
+    pub(super) fn icon_alert(&self,g:&super::tasks::Group)->bool{
+        g.windows.iter().any(|h|self.tasks.window(*h).is_some_and(|w|self.tray_view.for_app(&w.exe)))
+    }
+
     /// Tray icon `from`, on the dock or (`in_more`) in the "^" flyout,
     /// dragged to where icon `to` is.
     pub(super) fn move_tray_icon(&mut self, in_more: bool, from: usize, to: usize) {
@@ -172,6 +236,9 @@ impl Host {
             self.tray_view.shown.retain(|i| !is_mic_sign(i.id));
         }
         let view = &mut self.tray_view;
+        let front=self.tasks.active().and_then(|h|self.tasks.window(h)).map_or("",|w|w.exe.as_str());
+        if self.cfg.show_on_notification {view.observe(front);}
+        else {view.signals.clear();view.held=false;}
         // Pictures of icons that changed or went are forgotten.
         let live: HashSet<(TrayId, isize)> = all.iter().filter_map(|i| Some((i.id, i.icon.as_ref()?.handle().0 as isize))).collect();
         view.bitmaps.retain(|(id, h, ..), _| live.contains(&(*id, *h)));
@@ -269,6 +336,11 @@ impl Host {
         self.publish_tray_rects_for(Some(i));
         let silent = self.tray.as_ref().is_some_and(|t| t.is_silent(icon.id));
         if click != TrayClick::Right {
+            if self.tray_view.lit(icon.id){
+                self.tray_view.seen(&icon.exe);
+                self.sync_alerts();
+                self.redraw_all();
+            }
             super::winwatch::expect_app(super::tray::wide_handle(icon.hwnd));
         }
         if !post_click(icon, click, cursor()) {
@@ -547,6 +619,31 @@ fn hides_windows_mic(dock_mic: bool, own_button: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_signal_from_windows_icon_in_overflow() {
+        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW,CopyIcon,IDI_APPLICATION,IDI_INFORMATION};
+        use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
+        let com=unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.is_ok();
+        let picture=|id| Some(Arc::new(OwnedIcon::new(unsafe{CopyIcon(LoadIconW(None,id).unwrap()).unwrap()})));
+        let mut v=TrayView::default();
+        let exe="C:/QA/Weixin.exe";
+        let id=TrayId::Window(7777,77);
+        v.more.push(Icon{id,hwnd:7777,uid:77,callback:1,icon:picture(IDI_APPLICATION),
+            tip:String::new(),hidden:false,version:4,exe:exe.into()});
+        v.observe("");
+        assert!(!v.hold() && !v.lit(id));
+        v.more[0].icon=picture(IDI_INFORMATION);
+        v.observe("");
+        assert!(v.hold() && v.for_app(exe) && v.lit(id));
+        assert!(!v.for_app("C:/QA/other.exe"));
+        v.seen(exe);
+        assert!(!v.hold() && !v.lit(id));
+        v.more.clear();
+        v.observe("");
+        assert!(v.signals.is_empty());
+        if com {unsafe{CoUninitialize()}}
+    }
 
     #[test]
     fn the_speaker_tip_says_the_level_or_muted() {

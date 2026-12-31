@@ -229,6 +229,8 @@ pub struct BarScene {
     pub bin: Option<TaskCell>,
     /// The tray icons kept on the dock (a missing picture leaves a gap).
     pub tray: Vec<Option<ID2D1Bitmap1>>,
+    pub tray_alerts: Vec<bool>,
+    pub more_alert: bool,
     /// The "^" button when icons are kept off the dock: whether its
     /// flyout is open.
     pub chevron: Option<bool>,
@@ -996,11 +998,13 @@ fn paint(p: &mut Painter, parts: &DockParts, body: RectF, scene: &BarScene, look
     }
     if let (Some(cell), Some(open)) = (parts.chevron, scene.chevron) {
         p.icon(chevron_glyph(side, open), cell, CHEVRON * look.icons, theme.text);
+        if scene.more_alert {alert_dot(p,centred(cell,TRAY_ICON*look.icons));}
     }
-    for (cell, bmp) in parts.tray.iter().zip(&scene.tray) {
+    for (k,(cell, bmp)) in parts.tray.iter().zip(&scene.tray).enumerate() {
         if let Some(bmp) = bmp {
             p.crisp_image(bmp, centred(*cell, TRAY_ICON * look.icons));
         }
+        if scene.tray_alerts.get(k)==Some(&true) {alert_dot(p,centred(*cell,TRAY_ICON*look.icons));}
     }
     if let (Some(cell), Some(m)) = (parts.mic, scene.mic) {
         let (glyph, color) = mic_look(m, scene.accent, theme);
@@ -1044,6 +1048,13 @@ fn desktop_mark(cell: RectF, side: Side) -> RectF {
     }
 }
 
+fn alert_dot(p:&mut Painter,icon:RectF){
+    let x=icon.x+icon.w-1.0;
+    let y=icon.y+1.0;
+    p.round_rect(RectF{x:x-5.4,y:y-5.4,w:10.8,h:10.8},5.4,Rgba(32,32,38,232));
+    p.round_rect(RectF{x:x-4.0,y:y-4.0,w:8.0,h:8.0},4.0,Rgba(255,63,76,255));
+}
+
 /// One app's button: its background when in front or flashing, its icon
 /// (or a plain app glyph), and the running pill.
 fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
@@ -1070,6 +1081,8 @@ fn task(p: &mut Painter, cell: RectF, t: &TaskCell, accent: Rgba, look: &Look) {
         let r = badge_rect(icon, p.text_width(n, &st));
         p.round_rect(r, BADGE_H / 2.0, BADGE_COLOR);
         p.text(n, r, &st);
+    } else if t.flashing {
+        alert_dot(p,icon);
     }
     if t.running {
         let c = if t.active { accent } else { theme.subtext };
@@ -1418,6 +1431,26 @@ mod tests {
         assert_eq!(chevron_glyph(Side::Right, false), left);
     }
 
+    #[test]
+    fn alert_pixels_are_drawn_offscreen() {
+        use crate::ui::painter::shot;
+        let dev=shot::device();
+        let parts=layout_dock(48.0,1200.0,false,Contents{tasks:1,tray:1,chevron:true,..Contents::default()},BUTTON_W);
+        let theme=Theme::default();
+        let look=Look{theme:&theme,side:Side::Bottom,lens:Lens::default(),hair:0.5,icons:1.0,radius:DOCK_RADIUS};
+        for index in 0..4 {
+            let mut scene=sample_scene();
+            scene.tasks[0].flashing=index==1;
+            scene.tray_alerts=vec![index==2];
+            scene.more_alert=index==3;
+            let data=shot::drawn(&dev,(1200,48),1.0,(0,0),Rgba(30,31,32,255),|p|{
+                paint(p,&parts,RectF{x:0.0,y:0.0,w:parts.len,h:48.0},&scene,&look)
+            });
+            let red=data.chunks_exact(4).filter(|px|px[2]>245 && px[0]<85 && px[1]<72).count();
+            if index==0 {assert_eq!(red,0)} else {assert!(red>22,"{index} pixels={red}")}
+        }
+    }
+
     fn sample_scene() -> BarScene {
         BarScene {
             clock: Some(("16:00".into(), "17/12/2026".into())),
@@ -1425,7 +1458,7 @@ mod tests {
             mic: Some(Mic { muted: false, in_use: false }),
             lang: Some(super::super::lang::LangLabel { lang: "ZHO".into(), region: "CN".into() }),
             battery: Some((80, true)), net: Some(Net::Wired), net_rates: Some((1.0, 2.0)),
-            sound: Some(Sound::of(0.5, false)), quick: true, tray: vec![None], chevron: Some(false),
+            sound: Some(Sound::of(0.5, false)), quick: true, tray: vec![None], tray_alerts:vec![], more_alert:false, chevron: Some(false),
             desktop: true, desktop_line: true, highlight: true,
             tasks: vec![TaskCell { icon: None, large: None, running: true, active: false, flashing: false, badge: None }],
             bin: Some(TaskCell { icon: None, large: None, running: false, active: false, flashing: false, badge: None }),
@@ -1681,6 +1714,7 @@ mod tests {
                 quick: false,
                 tasks,
                 bin: Some(app(p, '\u{E74D}', Rgba(0x64, 0x74, 0x8B, 0xFF), (false, false), None)),
+                tray_alerts:vec![], more_alert:false,
                 tray: if compare.is_some() { vec![Some(shot::app_icon(p, 32, '\u{E753}', Rgba(0x64, 0x74, 0x8B, 0xFF)))] } else { Vec::new() },
                 chevron: Some(false),
                 desktop: true,
