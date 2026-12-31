@@ -72,13 +72,14 @@ pub fn dropped_files(data: &IDataObject) -> Vec<String> {
     }
 }
 
-// A private DesktopShelf drag carries no paths. Only return a bin hit to
-// the source. DesktopShelf confirms and recycles the document itself.
+// V2 offers standard files for chat apps, but never offers MOVE. Only
+// DesktopShelf may confirm and recycle. A bin hit returns LINK to the source.
+// A task icon still springs its window; the user drops inside the chat.
 fn shelf_document(data: &IDataObject) -> bool {
     unsafe {
-        let fmt = windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("DesktopShelf.RecycleDocument.v1"));
+        let fmt = windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("DesktopShelf.RecycleDocument.v2"));
         fmt != 0 && data.QueryGetData(&FORMATETC { cfFormat: fmt as u16, ..hdrop_format() }).is_ok()
-            && data.QueryGetData(&hdrop_format()).is_err()
+            && data.QueryGetData(&hdrop_format()).is_ok()
     }
 }
 
@@ -97,7 +98,7 @@ impl Target {
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let files = data.as_ref().map(dropped_files).unwrap_or_default();
-        let shelf_doc = files.is_empty() && data.as_ref().is_some_and(shelf_document);
+        let shelf_doc = files.len() == 1 && data.as_ref().is_some_and(shelf_document);
         self.shelf_doc.store(shelf_doc, Ordering::Relaxed);
         self.has_files.store(!files.is_empty(), Ordering::Relaxed);
         self.can_pin.store(pinnable(&files).next().is_some(), Ordering::Relaxed);
@@ -123,8 +124,8 @@ impl IDropTarget_Impl for Target_Impl {
         if self.shelf_doc.swap(false, Ordering::Relaxed) {
             run(Deferred::DragLeft(self.hwnd));
             if let Some(e) = unsafe { effect.as_mut() } {
-                *e = if agreed == DROPEFFECT_MOVE && data.as_ref().is_some_and(shelf_document) {
-                    DROPEFFECT_MOVE
+                *e = if agreed == DROPEFFECT_LINK && data.as_ref().is_some_and(shelf_document) {
+                    DROPEFFECT_LINK
                 } else { DROPEFFECT_NONE };
             }
             return Ok(());
@@ -151,9 +152,32 @@ impl Target_Impl {
         let want = self.over(pt);
         // SAFETY: OLE passes a valid effect for the call (checked anyway).
         let Some(e) = (unsafe { effect.as_mut() }) else { return DROPEFFECT_NONE };
-        *e = within(*e, want);
+        *e = if self.shelf_doc.load(Ordering::Relaxed) {
+            document_effect(*e, want)
+        } else {
+            within(*e, want)
+        };
         *e
     }
+}
+
+fn document_effect(offers: DROPEFFECT, want: DROPEFFECT) -> DROPEFFECT {
+    if want == DROPEFFECT_MOVE && (offers.0 & DROPEFFECT_LINK.0) != 0 {
+        DROPEFFECT_LINK
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
+#[test]
+fn shelf_file_drop_only_acknowledges_bin_and_never_requests_move() {
+    let offers = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0);
+    assert_eq!(document_effect(offers, DROPEFFECT_MOVE), DROPEFFECT_LINK);
+    for want in [DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE] {
+        assert_eq!(document_effect(offers, want), DROPEFFECT_NONE);
+    }
+    assert_eq!(document_effect(DROPEFFECT_COPY, DROPEFFECT_MOVE), DROPEFFECT_NONE);
+    assert_eq!(within(offers, DROPEFFECT_MOVE), DROPEFFECT_NONE);
 }
 
 /// What the dock wants to do with a drag, within what its source `offers`.

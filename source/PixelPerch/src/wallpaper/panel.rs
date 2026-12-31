@@ -251,6 +251,7 @@ impl WallPanel {
         }
         let name = match pick {
             Pick::Yours => Some(tr("Yours")),
+            Pick::Picture(id) if super::offline::IDS.contains(&id.as_str()) => Some(tr("Offline scene")),
             Pick::Picture(_) if todays => Some(tr("Today's")),
             Pick::Picture(_) => None,
         };
@@ -350,7 +351,9 @@ impl WallPanel {
                 shelf.looking = false;
                 shelf.looked = Some((now_ms(), Day::today().number(), r.is_ok()));
                 if *s == self.section {
-                    self.trouble = r.clone().err();
+                    self.trouble = r.clone().err().map(|e| {
+                        if e == super::OFFLINE { "Online list unavailable. Try offline scenes".to_string() } else { e }
+                    });
                 }
             }
             News::Changed(r) => {

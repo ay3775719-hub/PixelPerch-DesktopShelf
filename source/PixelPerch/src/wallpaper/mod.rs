@@ -6,6 +6,7 @@
 pub mod colours;
 pub mod desk;
 pub mod panel;
+mod offline;
 pub mod sources;
 
 use std::path::{Path, PathBuf};
@@ -259,12 +260,18 @@ fn fetched(net: &Net, id: &str, size: (u32, u32), small: bool) -> Result<Vec<u8>
 }
 
 /// The picture cut to the screen, as a file.
-fn full_file(net: &Net, id: &str, size: (u32, u32)) -> Result<PathBuf, String> {
+fn full_file(net: Option<&Net>, id: &str, size: (u32, u32)) -> Result<PathBuf, String> {
+    if !offline::IDS.contains(&id) && sources::address(id, size, false).is_none() {
+        return Err(OFFLINE.into());
+    }
     let file = dir().join(sources::file_name(id, size));
     if file.exists() {
         return Ok(file);
     }
-    let bytes = fetched(net, id, size, false)?;
+    let bytes = match offline::landscape(id, false) {
+        Some(bytes) => bytes,
+        None => fetched(net.ok_or(OFFLINE)?, id, size, false)?,
+    };
     let part = file.with_extension("part");
     save_cut(&bytes, size, &part).map_err(|e| {
         log::debug(&format!("cutting a wallpaper failed: {:#010x}", e.code().0));
@@ -289,6 +296,33 @@ fn small_file(id: &str) -> PathBuf {
     dir().join("small").join(format!("{id}.jpg"))
 }
 
+// Keep the offline cards independent of HTTP and of the daily wallpaper setting.
+fn with_scenes(tx: &EventSender, section: Section, mut cards: Vec<Picture>) {
+    for pic in offline::pictures() {
+        if let Some(bytes) = offline::landscape(&pic.id, true)
+            && let Ok((w,h,px)) = decode_pixels(&bytes, THUMB.0)
+        {
+            send(tx, News::Thumb(Pick::Picture(pic.id.clone()), Pixels { w,h,px }));
+            cards.push(pic);
+        }
+    }
+    send(tx, News::Pictures(section, cards));
+}
+
+fn cached_cards(tx: &EventSender, known: &Listed) -> Vec<Picture> {
+    let mut cards = Vec::new();
+    for pic in &known.pictures {
+        if sources::address(&pic.id, THUMB, true).is_none() { continue; }
+        if let Ok(bytes) = std::fs::read(small_file(&pic.id))
+            && let Ok((w,h,px)) = decode_pixels(&bytes, THUMB.0)
+        {
+            send(tx, News::Thumb(Pick::Picture(pic.id.clone()), Pixels { w,h,px }));
+            cards.push(pic.clone());
+        }
+    }
+    cards
+}
+
 /// Fills a section: what is kept at once, then (with `refresh`) what is new.
 /// `open` says whether the tab still is: pictures are only read for an open
 /// one, and not before it has been open for a moment.
@@ -299,7 +333,10 @@ pub fn look(tx: EventSender, section: Section, refresh: bool, open: Arc<AtomicBo
             return;
         }
         let known: Listed = read_json(&list_file(section));
-        send(&tx, News::Pictures(section, known.pictures.clone()));
+        let cached = cached_cards(&tx, &known);
+        if !cached.is_empty() || !refresh {
+            with_scenes(&tx, section, cached.clone());
+        }
         let kept: Kept = read_json("kept.json");
         let slots = desk::now().unwrap_or_default();
         let now = current(&slots, &dir());
@@ -313,21 +350,26 @@ pub fn look(tx: EventSender, section: Section, refresh: bool, open: Arc<AtomicBo
         if let Some(path) = own.filter(|_| open.load(Ordering::Relaxed)) {
             send_thumb(&tx, Pick::Yours, &path);
         }
-        for p in known.pictures.iter().take_while(|_| open.load(Ordering::Relaxed)) {
-            send_thumb(&tx, Pick::Picture(p.id.clone()), &small_file(&p.id));
-        }
         if refresh {
-            send(&tx, News::Looked(section, look_for_new(&tx, section, &known)));
+            let done = look_for_new(&tx, section, &cached);
+            finish_lookup(&tx, section, cached.is_empty(), done);
         }
     });
 }
 
+fn finish_lookup(tx: &EventSender, section: Section, no_cache: bool, result: Result<(), String>) {
+    if result.is_err() && no_cache {
+        with_scenes(tx, section, Vec::new());
+    }
+    send(tx, News::Looked(section, result));
+}
+
 /// Today's pictures of a section, asked for once a day (Bing's can change
 /// at any time).
-fn todays(net: &Net, section: Section, size: (u32, u32)) -> Result<Listed, String> {
+fn todays(net: &Net, section: Section, size: (u32, u32), use_cache: bool) -> Result<Listed, String> {
     let day = Day::today().number();
     let known: Listed = read_json(&list_file(section));
-    if known.day == day && !known.pictures.is_empty() && !section.changes_any_time() {
+    if use_cache && known.day == day && !known.pictures.is_empty() && !section.changes_any_time() {
         return Ok(known);
     }
     let got = sources::fetch(net, section, day, size).map_err(|e| {
@@ -337,46 +379,47 @@ fn todays(net: &Net, section: Section, size: (u32, u32)) -> Result<Listed, Strin
     if got.is_empty() {
         return Err(OFFLINE.into());
     }
-    let new = Listed { day, pictures: got };
-    if let Err(e) = write_json(&list_file(section), &new) {
-        log::debug(&format!("wallpaper list not saved: {e}"));
-    }
-    Ok(new)
+    Ok(Listed { day, pictures: got })
 }
 
-fn look_for_new(tx: &EventSender, section: Section, known: &Listed) -> Result<(), String> {
+fn look_for_new(tx: &EventSender, section: Section, cached: &[Picture]) -> Result<(), String> {
     let mut net = Net::new().map_err(|_| OFFLINE)?;
     net.limit(8);
-    let new = todays(&net, section, screen_size())?;
-    if new.pictures != known.pictures {
-        send(tx, News::Pictures(section, new.pictures.clone()));
-    }
+    let new = todays(&net, section, screen_size(), !cached.is_empty())?;
     let mut failures = 0;
-    let mut incomplete = false;
-    for p in &new.pictures {
-        let small = small_file(&p.id);
-        if small.exists() {
-            if !known.pictures.contains(p) {
-                send_thumb(tx, Pick::Picture(p.id.clone()), &small);
-            }
-            continue;
-        }
-        net.limit(5);
-        let got = fetched(&net, &p.id, THUMB, true).and_then(|b| write_whole(&small, &b).map_err(|e| e.to_string()));
-        match got {
-            Ok(()) => {
-                failures = 0;
-                send_thumb(tx, Pick::Picture(p.id.clone()), &small);
-            }
-            Err(e) => {
-                log::debug(&e);
-                incomplete = true;
+    let mut cards = Vec::new();
+    for pic in &new.pictures {
+        if sources::address(&pic.id, THUMB, true).is_none() { continue; }
+        if !cached.contains(pic) {
+            net.limit(5);
+            let got = fetched(&net, &pic.id, THUMB, true);
+            let decoded = got.as_ref().ok().and_then(|b| decode_pixels(b, THUMB.0).ok());
+            let Some((w, h, px)) = decoded else {
                 failures += 1;
                 if failures >= 2 { break; }
+                continue;
+            };
+            if let Ok(bytes) = got {
+                let _ = write_whole(&small_file(&pic.id), &bytes);
             }
+            send(tx, News::Thumb(Pick::Picture(pic.id.clone()), Pixels { w, h, px }));
+        }
+        failures = 0;
+        cards.push(pic.clone());
+        // Publish only decoded cards; never replace usable cache with a blank grid.
+        if cards.len() == 1 {
+            let _ = write_json(&list_file(section), &new);
+        }
+        if cached.is_empty() {
+            send(tx, News::Pictures(section, cards.clone()));
         }
     }
-    if incomplete { return Err(OFFLINE.into()); }
+    if cards.is_empty() {
+        return Err(k!("Previews unavailable. Offline scenes available").into());
+    }
+    let partial = cards.len() < new.pictures.len();
+    with_scenes(tx, section, cards);
+    if partial { return Err(k!("Some previews failed. Retry").into()); }
     // Not while a picture is being put up.
     let _one = JOB.lock().unwrap_or_else(|e| e.into_inner());
     tidy(&desk::now().unwrap_or_default());
@@ -408,7 +451,7 @@ fn desk_now() -> Vec<Slot> {
 }
 
 /// Puts picture `id` on every screen, keeping the user's own first.
-fn put_up(net: &Net, id: &str, size: (u32, u32)) -> Result<Kept, String> {
+fn put_up(net: Option<&Net>, id: &str, size: (u32, u32)) -> Result<Kept, String> {
     let file = full_file(net, id, size)?;
     let slots = desk::now().map_err(|_| NOT_SET)?;
     let kept = keep_yours(&slots, &read_kept()?).map_err(|e| {
@@ -463,7 +506,8 @@ pub fn choose(tx: EventSender, pick: Pick, size: (u32, u32)) {
         let _one = JOB.lock().unwrap_or_else(|e| e.into_inner());
         let done = match &pick {
             Pick::Yours => put_back(),
-            Pick::Picture(id) => Net::new().map_err(|_| OFFLINE.to_string()).and_then(|mut net| { net.limit(35); put_up(&net, id, size).map(|_| ()) }),
+            Pick::Picture(id) if offline::IDS.contains(&id.as_str()) => put_up(None, id, size).map(|_| ()),
+            Pick::Picture(id) => Net::new().map_err(|_| OFFLINE.to_string()).and_then(|mut net| { net.limit(35); put_up(Some(&net), id, size).map(|_| ()) }),
         };
         if done.is_ok() {
             after_change(&tx);
@@ -485,13 +529,15 @@ pub fn daily(tx: EventSender, section: Section, size: (u32, u32)) {
 }
 
 fn put_up_todays(section: Section, size: (u32, u32)) -> Result<bool, String> {
-    let net = Net::new().map_err(|_| OFFLINE)?;
-    let listed = todays(&net, section, size)?;
+    let mut net = Net::new().map_err(|_| OFFLINE)?;
+    net.limit(8);
+    let listed = todays(&net, section, size, true)?;
     let first = listed.pictures.first().ok_or(OFFLINE)?;
     if read_kept()?.daily == first.id {
         return Ok(false);
     }
-    let kept = put_up(&net, &first.id, size)?;
+    net.limit(35);
+    let kept = put_up(Some(&net), &first.id, size)?;
     write_json("kept.json", &Kept { daily: first.id.clone(), ..kept }).map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -499,6 +545,21 @@ fn put_up_todays(section: Section, size: (u32, u32)) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_anime_lookup_publishes_offline_cards_before_retry_without_changing_desktop() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let (tx,rx) = EventSender::new(windows::Win32::Foundation::HWND::default());
+        finish_lookup(&tx, Section::Anime, true, Err(OFFLINE.to_string()));
+        for _ in offline::IDS {
+            assert!(matches!(rx.try_recv(),Ok(AppEvent::Wallpaper(News::Thumb(Pick::Picture(_),_)))));
+        }
+        assert!(matches!(rx.try_recv(),Ok(AppEvent::Wallpaper(News::Pictures(Section::Anime, cards))) if cards == offline::pictures()));
+        assert!(matches!(rx.try_recv(),Ok(AppEvent::Wallpaper(News::Looked(Section::Anime,Err(_))))));
+        finish_lookup(&tx, Section::Anime, false, Err(OFFLINE.to_string()));
+        assert!(matches!(rx.try_recv(),Ok(AppEvent::Wallpaper(News::Looked(Section::Anime,Err(_))))));
+        assert!(rx.try_recv().is_err());
+    }
 
     const FOLDER: &str = r"E:\App\data\wallpapers";
 
@@ -605,12 +666,17 @@ mod tests {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
         let mut net = Net::new().unwrap();
         let mut worked = 0;
-        for section in [Section::Calm, Section::Today, Section::Photos] {
+        for section in [Section::Anime, Section::Calm, Section::Today, Section::Photos] {
             net.limit(8);
             let now = Instant::now();
             let got = sources::fetch(&net, section, Day::today().number(), screen_size());
             net.limit(5);
             let preview = got.as_ref().ok().and_then(|v| v.first()).and_then(|p| fetched(&net, &p.id, THUMB, true).ok()).and_then(|b| decode_pixels(&b, THUMB.0).ok());
+            if section == Section::Anime {
+                net.limit(25);
+                let full = got.as_ref().ok().and_then(|v| v.first()).and_then(|p| fetched(&net, &p.id, screen_size(), false).ok()).and_then(|b| decode_pixels(&b, THUMB.0).ok());
+                println!("Anime full image decodes: {}", full.is_some());
+            }
             println!("{section:?} {:?} preview={} {:?}", got.as_ref().map(|v| v.len()), preview.is_some(), now.elapsed());
             if preview.is_some() {worked += 1;}
         }

@@ -30,3 +30,23 @@ python package.py out\DesktopShelf.exe source\PixelPerch\target\release\pixelper
 ## 自检
 
 在解压后的独立测试目录执行 DesktopShelf.exe --check，可检查分类加载与预览渲染。自检生成的 check.txt 和 preview.png 可能含目标电脑信息，请勿提交。测试实际模式切换前请先退出其他副本，确认有「恢复原桌面.cmd」。验证原桌面恢复、智能隐藏、应用闪烁唤出及 Muse 图标连续打开和收起。
+
+## V10 回归测试
+
+在仓库根目录保留上面的 $cs 和 out 目录，先构建 DesktopShelf.exe。测试使用独立临时目录、本地拖放接收控件和屏幕外的测试窗口，不对聊天应用发送内容。
+
+~~~powershell
+& $cs /nologo /optimize+ /platform:x64 /target:exe /codepage:65001 /out:out\ShelfRegression.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll tests\ShelfRegression.cs
+if ($LASTEXITCODE) { throw 'Test build failed' }
+& .\out\ShelfRegression.exe
+if ($LASTEXITCODE) { throw 'Regression failed' }
+Push-Location source\PixelPerch
+try {
+    cargo test --locked --bin pixelperch -- wallpaper:: net::tests:: taskbar::drop:: --test-threads=1
+    if ($LASTEXITCODE) { throw 'Rust tests failed' }
+    # 下行需要联网，读取在线列表、预览和一张动漫原图，不设置桌面背景
+    cargo test --locked --bin pixelperch portable_wallpaper_probe -- --ignored --nocapture
+} finally { Pop-Location }
+~~~
+
+V10 发行构建沿用独立 Windows SDK 的 rc.exe 直接编译 res/app.rc，使用 rust-lld 及静态 CRT。标准开发者环境仍使用仓库的 embed-resource 构建脚本。发行包只含运行文件，不含本地测试目录和个人配置。

@@ -172,13 +172,19 @@ pub fn fetch(net: &Net, section: Section, day: i64, size: (u32, u32)) -> windows
     if let Some((kind, query)) = section.search() {
         let ask = |page| Ok::<_, windows::core::Error>(net.json(&wallhaven_search(kind, query, page, size))?.as_ref().map(parse_wallhaven));
         let (page, mut round) = page_of(day, DAYS);
-        let Some((mut pictures, pages)) = ask(page)? else { return Ok(Vec::new()) };
-        if pages < DAYS {
+        // Some servers return a null response or a 404 for an out-of-range
+        // daily page. Retry the same SFW category with fewer screen filters.
+        let (mut pictures, pages) = ask(page)?.unwrap_or_default();
+        if pages > 0 && pages < DAYS {
             let (right, r) = page_of(day, pages);
             round = r;
             if right != page {
                 pictures = ask(right)?.map(|(p, _)| p).unwrap_or_default();
             }
+        }
+        if pictures.is_empty() {
+            let fallback = format!("{WALLHAVEN}?q={}&categories={kind}&purity=100&sorting=favorites&page=1", url_encode(query));
+            pictures = net.json(&fallback)?.as_ref().map(parse_wallhaven).unwrap_or_default().0;
         }
         let n = pictures.len().max(1);
         pictures.rotate_left(round % n);
@@ -229,7 +235,7 @@ pub fn file_name(id: &str, (w, h): (u32, u32)) -> String {
 /// Which picture a file of ours shows.
 pub fn id_of_file(name: &str) -> Option<&str> {
     let id = name.strip_suffix(".jpg")?.rsplit_once('_')?.0;
-    safe_id(id).then_some(id)
+    (safe_id(id) || super::offline::IDS.contains(&id)).then_some(id)
 }
 
 #[cfg(test)]
