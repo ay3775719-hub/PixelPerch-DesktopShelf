@@ -328,6 +328,7 @@ static class DocumentPins {
   }
  }
  public static void Associate(int index,string path,bool onlyNew){SetSource(index,path,onlyNew,false);}
+ public static string ReadDestination(int index){return Read().SaveDirs[index];}
  public static void SaveDirectory(int index,string path){SetSource(index,path,false,true);}
  static void SetSource(int index,string path,bool onlyNew,bool saveDir){
   var s=Read();
@@ -468,7 +469,7 @@ static class LinkedFiles {
    !partial.Contains(f.Extension)&&!f.Name.StartsWith("~$")&&!f.Name.StartsWith(".")&&
    (start<0?true:start>0?f.CreationTimeUtc.Ticks>=start:DocumentPins.Accepts(f.FullName)));
   if(start>0)return files.OrderByDescending(f=>f.CreationTimeUtc).ThenBy(f=>f.Name).Select(f=>f.FullName).ToArray();
-  return files.OrderByDescending(f=>f.LastWriteTimeUtc).ThenBy(f=>f.Name).Take(100).Select(f=>f.FullName).ToArray();
+  return files.OrderByDescending(f=>start<0&&f.CreationTimeUtc>f.LastWriteTimeUtc?f.CreationTimeUtc:f.LastWriteTimeUtc).ThenBy(f=>f.Name).Take(100).Select(f=>f.FullName).ToArray();
  }
  public static void Poll(){
   if(busy||sources.All(x=>x==null))return;
@@ -504,15 +505,15 @@ sealed class LabelEditor:Form {
    dialog.AutoScaleMode=AutoScaleMode.Dpi;dialog.AutoScaleDimensions=new SizeF(96,96);
    dialog.ClientSize=new Size(426,184);dialog.StartPosition=FormStartPosition.CenterScreen;
    dialog.MinimizeBox=dialog.MaximizeBox=dialog.ShowInTaskbar=false;
-   dialog.BackColor=Color.FromArgb(25,37,48);dialog.ForeColor=Color.White;
+   dialog.BackColor=ShelfTheme.Surface;dialog.ForeColor=Color.White;
    var prompt=new Label{Text=hint,UseMnemonic=false,ForeColor=Color.FromArgb(209,227,239)};
    prompt.SetBounds(18,17,396,24);
    var input=new TextBox{Text=text,AccessibleName=title,MaxLength=limit,Font=new Font("Microsoft YaHei UI",11f)};
-   input.SetBounds(20,48,386,32);
+   input.SetBounds(20,48,386,32);ShelfTheme.Field(dialog,input);
    var error=new Label{ForeColor=Color.LightSalmon,UseMnemonic=false};
    error.SetBounds(18,88,388,40);
-   var cancel=new Button{Text="取消",DialogResult=DialogResult.Cancel,FlatStyle=FlatStyle.Flat,BackColor=Color.FromArgb(53,69,82)};
-   var ok=new Button{Text="保存",FlatStyle=FlatStyle.Flat,BackColor=Color.FromArgb(255,212,124),ForeColor=dialog.BackColor};
+   var cancel=new ShelfButton{Text="取消",DialogResult=DialogResult.Cancel,FlatStyle=FlatStyle.Flat,BackColor=ShelfTheme.Control};
+   var ok=new ShelfButton{Text="保存",FlatStyle=FlatStyle.Flat,BackColor=ShelfTheme.Text,ForeColor=dialog.BackColor};
    cancel.SetBounds(210,131,92,34);ok.SetBounds(314,131,92,34);cancel.FlatAppearance.BorderSize=ok.FlatAppearance.BorderSize=0;
    dialog.Controls.AddRange(new Control[]{input,prompt,error,ok,cancel});dialog.AcceptButton=ok;dialog.CancelButton=cancel;
    dialog.Shown+=delegate{dialog.Activate();input.Focus();input.SelectAll();};
@@ -703,9 +704,9 @@ static class Shelf {
   if(ShowingIcons||quitting||DesktopMode.Exiting())return;
   FileFinder.Dismiss();if(finder!=null)finder.Hide();
   var bar=new Form{Text="DesktopShelf.Native",FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,
-   StartPosition=FormStartPosition.Manual,ClientSize=new Size(212,39),BackColor=Color.FromArgb(29,38,49),KeyPreview=true};
-  var back=new Button{Text="返回分类区",Font=small,ForeColor=Color.White,BackColor=Color.FromArgb(47,85,112),FlatStyle=FlatStyle.Flat};
-  var exit=new Button{Text="原桌面",Font=small,ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+   StartPosition=FormStartPosition.Manual,ClientSize=new Size(212,39),BackColor=ShelfTheme.Surface,KeyPreview=true};
+  var back=new ShelfButton{Text="返回分类区",Font=small,ForeColor=ShelfTheme.Surface,BackColor=ShelfTheme.Text,FlatStyle=FlatStyle.Flat};
+  var exit=new ShelfButton{Text="原桌面",Font=small,ForeColor=Color.White,BackColor=ShelfTheme.Control,FlatStyle=FlatStyle.Flat};
   back.FlatAppearance.BorderSize=exit.FlatAppearance.BorderSize=0;
   back.SetBounds(3,3,122,33);exit.SetBounds(128,3,81,33);
   bar.Controls.Add(back);bar.Controls.Add(exit);
@@ -782,6 +783,7 @@ static class Shelf {
     int gone=0;
     timer.Tick+=delegate{
      if(quitting)return;
+     SaveTargets.Tick();
      if(!ShowingIcons&&Browser!=null)Browser.Hover();
      if(!ShowingIcons)foreach(var p in Panels)p.Hover();
      if(DesktopMode.Exiting()){Stop();return;}
@@ -804,7 +806,7 @@ static class Shelf {
     };
     timer.Start();Application.Run();timer.Dispose();refresh.Dispose();
     }finally{
-     Feedback.Dismiss();DesktopMode.End();Glass.Stop(false);CloseBrowser();foreach(var p in Panels)if(p!=null)p.ClosePanel();
+     SaveTargets.Dismiss();Feedback.Dismiss();DesktopMode.End();Glass.Stop(false);CloseBrowser();foreach(var p in Panels)if(p!=null)p.ClosePanel();
     }
    }
    return 0;
@@ -909,20 +911,20 @@ sealed class NewFolderDialog:Form {
   AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
   ClientSize=new Size(458,209);StartPosition=FormStartPosition.CenterScreen;
   MinimizeBox=MaximizeBox=false;ShowInTaskbar=false;
-  BackColor=Color.FromArgb(25,37,48);ForeColor=Color.White;
-  var title=new Label{Text="保存位置",ForeColor=Color.FromArgb(255,212,124),AutoSize=true};
+  BackColor=ShelfTheme.Surface;ForeColor=Color.White;
+  var title=new Label{Text="保存位置",ForeColor=ShelfTheme.Text,AutoSize=true};
   title.Location=new Point(20,15);
   var path=new TextBox{Text=dir,ReadOnly=true,TabStop=false,BorderStyle=BorderStyle.None,
-    BackColor=BackColor,ForeColor=Color.FromArgb(208,223,233),AccessibleName="保存位置"};
-  path.SetBounds(21,39,416,23);
+    BackColor=BackColor,ForeColor=ShelfTheme.Muted,AccessibleName="保存位置"};
+  path.SetBounds(21,39,416,23);path.Select(path.TextLength,0);path.ScrollToCaret();
   nameBox.Font=new Font("Microsoft YaHei UI",11f);nameBox.AccessibleName=kind+"名称";
-  nameBox.SetBounds(20,70,418,32);nameBox.TabIndex=0;
+  nameBox.SetBounds(20,70,418,32);nameBox.TabIndex=0;ShelfTheme.Field(this,nameBox);
   nameBox.Text=SuggestName(dir,"新建"+kind,ext);
-  message.SetBounds(18,107,420,41);message.ForeColor=Color.FromArgb(255,166,146);message.UseMnemonic=false;
-  var cancel=new Button{Text="取消",DialogResult=DialogResult.Cancel,FlatStyle=FlatStyle.Flat,TabIndex=2};
-  var ok=new Button{Text="创建",FlatStyle=FlatStyle.Flat,BackColor=Color.FromArgb(255,212,124),ForeColor=BackColor,TabIndex=1};
+  message.SetBounds(18,107,420,41);message.ForeColor=ShelfTheme.Danger;message.UseMnemonic=false;
+  var cancel=new ShelfButton{Text="取消",DialogResult=DialogResult.Cancel,FlatStyle=FlatStyle.Flat,TabIndex=2};
+  var ok=new ShelfButton{Text="创建",FlatStyle=FlatStyle.Flat,BackColor=ShelfTheme.Text,ForeColor=BackColor,TabIndex=1};
   cancel.FlatAppearance.BorderSize=ok.FlatAppearance.BorderSize=0;
-  cancel.BackColor=Color.FromArgb(52,67,80);
+  cancel.BackColor=ShelfTheme.Control;
   cancel.SetBounds(242,154,92,34);ok.SetBounds(346,154,92,34);
   AcceptButton=ok;CancelButton=cancel;
   Controls.AddRange(new Control[]{title,path,nameBox,message,cancel,ok});
@@ -937,8 +939,90 @@ sealed class NewFolderDialog:Form {
 
 
 
+// Shared dark surface, control and selection colors for the native shelf.
+static class ShelfTheme {
+ public static readonly Color Surface=Color.FromArgb(26,29,35),Control=Color.FromArgb(39,43,51),
+  Hover=Color.FromArgb(54,60,70),Border=Color.FromArgb(65,70,80),
+  Text=Color.FromArgb(244,246,249),Muted=Color.FromArgb(181,190,204),Danger=Color.FromArgb(255,154,148);
+ public static readonly Font Emphasis=new Font("Microsoft YaHei UI",9.5f,FontStyle.Bold);
+ [DllImport("dwmapi.dll")]static extern int DwmSetWindowAttribute(IntPtr h,int key,ref int value,int size);
+ public static void Field(Form parent,TextBox field){
+  parent.HandleCreated+=delegate{
+   if(SystemInformation.HighContrast)return;
+   int dark=1;
+   if(DwmSetWindowAttribute(parent.Handle,20,ref dark,4)!=0)DwmSetWindowAttribute(parent.Handle,19,ref dark,4);
+  };
+  field.ForeColor=Text;field.BackColor=Control;field.BorderStyle=BorderStyle.None;
+  field.SetBounds(field.Left+10,field.Top+2,field.Width-20,field.Height);
+  parent.Paint+=delegate(object sender,PaintEventArgs e){
+   var r=field.Bounds;r.Inflate(10,7);
+   e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+   Tile(e.Graphics,r,Control,field.Focused?Muted:Border,8);
+  };
+  field.GotFocus+=delegate{parent.Invalidate();};field.LostFocus+=delegate{parent.Invalidate();};
+ }
+ public static void Tile(Graphics g,RectangleF r,Color fill,Color edge,float radius){
+  using(var path=PanelWindow.Round(r,radius))
+  using(var pen=new Pen(edge))
+  using(var brush=new SolidBrush(fill)){
+   g.FillPath(brush,path);g.DrawPath(pen,path);
+  }
+ }
+}
+
+sealed class ShelfButton:Button {
+ bool hover;
+ public ShelfButton(){Cursor=Cursors.Hand;SetStyle(ControlStyles.OptimizedDoubleBuffer,true);}
+ protected override void OnMouseEnter(EventArgs e){hover=true;Invalidate();base.OnMouseEnter(e);}
+ protected override void OnMouseLeave(EventArgs e){hover=false;Invalidate();base.OnMouseLeave(e);}
+ protected override void OnPaint(PaintEventArgs e){
+  var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
+  g.Clear(Parent.BackColor);
+  bool primary=BackColor==ShelfTheme.Text;
+  var fill=hover?(primary?Color.FromArgb(220,225,233):ShelfTheme.Hover):BackColor;
+  ShelfTheme.Tile(g,new RectangleF(1,1,Width-3,Height-3),fill,Focused?ShelfTheme.Muted:primary?fill:ShelfTheme.Border,8);
+  TextRenderer.DrawText(g,Text,Font,ClientRectangle,Enabled?ForeColor:ShelfTheme.Muted,
+   TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix);
+ }
+}
+
+// A non-focusable group of six choices. The Save As edit must retain keyboard focus.
+sealed class SaveChoice:Button {
+ public Color Accent;
+ public bool Selected,CloseButton;
+ bool hover;
+ public SaveChoice(){
+  SetStyle(ControlStyles.Selectable,false);
+  SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true);
+  TabStop=false;Cursor=Cursors.Hand;FlatStyle=FlatStyle.Flat;
+ }
+ protected override void OnMouseEnter(EventArgs e){hover=true;Invalidate();base.OnMouseEnter(e);}
+ protected override void OnMouseLeave(EventArgs e){hover=false;Invalidate();base.OnMouseLeave(e);}
+ protected override void OnPaint(PaintEventArgs e){
+  var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
+  g.Clear(ShelfTheme.Surface);
+  if(CloseButton){
+   if(hover)ShelfTheme.Tile(g,new RectangleF(1,1,Width-3,Height-3),ShelfTheme.Hover,ShelfTheme.Hover,6);
+   using(var p=new Pen(ShelfTheme.Muted,1.5f)){
+    int x=Width/2,y=Height/2;g.DrawLine(p,x-4,y-4,x+4,y+4);g.DrawLine(p,x+4,y-4,x-4,y+4);
+   }
+   return;
+  }
+  var fill=Selected?ShelfTheme.Text:hover?ShelfTheme.Hover:ShelfTheme.Control;
+  var text=Selected?ShelfTheme.Surface:ShelfTheme.Text;
+  ShelfTheme.Tile(g,new RectangleF(1,1,Width-3,Height-3),fill,Selected?fill:hover?ShelfTheme.Muted:ShelfTheme.Border,8);
+  int mid=Height/2;
+  if(Selected){
+   using(var p=new Pen(text,1.8f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
+    g.DrawLines(p,new Point[]{new Point(11,mid),new Point(15,mid+4),new Point(21,mid-4)});
+  }else using(var dot=new SolidBrush(Accent))g.FillEllipse(dot,12,mid-4,8,8);
+  TextRenderer.DrawText(g,Text,Font,new Rectangle(25,0,Width-31,Height),text,
+   TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine);
+ }
+}
+
 sealed class ShelfMenu:ToolStripProfessionalRenderer {
- static readonly Color bg=Color.FromArgb(29,38,49),fg=Color.FromArgb(239,245,250),edge=Color.FromArgb(69,83,98);
+ static readonly Color bg=ShelfTheme.Surface,fg=ShelfTheme.Text,edge=ShelfTheme.Border;
  static readonly ShelfMenu renderer=new ShelfMenu(){RoundedEdges=false};
  public static ContextMenuStrip Style(ContextMenuStrip menu){
   if(!SystemInformation.HighContrast)Apply(menu);
@@ -946,12 +1030,15 @@ sealed class ShelfMenu:ToolStripProfessionalRenderer {
  }
  static void Apply(ToolStripDropDown menu){
   menu.Renderer=renderer;menu.BackColor=bg;menu.ForeColor=fg;
+  menu.Padding=new Padding(4,5,4,5);
+  bool spacious=menu.Items.Count<19||Screen.FromPoint(Cursor.Position).WorkingArea.Height>=Math.Max(900,menu.Font.Height*51);
   var list=menu as ToolStripDropDownMenu;
   if(list!=null){list.ShowImageMargin=false;list.ShowCheckMargin=false;}
   foreach(ToolStripItem item in menu.Items){
    var m=item as ToolStripMenuItem;
    if(m==null)continue;
-   m.ForeColor=m.Text.StartsWith("删除原")?Color.FromArgb(255,160,151):fg;
+   m.Padding=spacious?new Padding(5,4,5,4):new Padding(5,1,5,1);
+   m.ForeColor=m.Text.StartsWith("删除原")?ShelfTheme.Danger:fg;
    if(m.HasDropDownItems)Apply(m.DropDown);
   }
  }
@@ -961,10 +1048,13 @@ sealed class ShelfMenu:ToolStripProfessionalRenderer {
  }
  protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e){
   if(!e.Item.Selected||!e.Item.Enabled)return;
-  using(var brush=new SolidBrush(Color.FromArgb(52,79,103)))e.Graphics.FillRectangle(brush,2,0,e.Item.Width-4,e.Item.Height);
+  e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+  ShelfTheme.Tile(e.Graphics,new RectangleF(1,1,e.Item.Width-3,e.Item.Height-3),ShelfTheme.Hover,ShelfTheme.Hover,6);
  }
  protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e){
-  e.TextColor=e.Item.Enabled?e.Item.ForeColor:Color.FromArgb(153,171,188);base.OnRenderItemText(e);
+  e.TextColor=e.Item.Enabled?e.Item.ForeColor:ShelfTheme.Muted;
+  if(e.Item.Enabled)base.OnRenderItemText(e);
+  else TextRenderer.DrawText(e.Graphics,e.Text,e.TextFont,e.TextRectangle,e.TextColor,e.TextFormat);
  }
  protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e){e.ArrowColor=fg;base.OnRenderArrow(e);}
  protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e){
@@ -1054,33 +1144,33 @@ sealed class FileFinder:Form {
  readonly Timer delay=new Timer{Interval=240};
  CancellationTokenSource running;
  bool pending;
- static readonly Color muted=Color.FromArgb(176,198,216),panel=Color.FromArgb(35,47,60);
+ static readonly Color muted=ShelfTheme.Muted,panel=ShelfTheme.Control;
  public static void Dismiss(){if(current!=null&&!current.IsDisposed)current.Close();}
  public static void Open(string path){
   if(current!=null&&!current.IsDisposed)current.Close();
   current=new FileFinder(path);current.Show();current.Activate();current.input.Focus();
  }
  Button ActionButton(string title,int x,Action action){
-  var b=new Button{Text=title,BackColor=panel,ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+  var b=new ShelfButton{Text=title,BackColor=panel,ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
   b.FlatAppearance.BorderSize=0;b.SetBounds(x,411,106,34);
   b.Click+=delegate{Shelf.Guard(action);};Controls.Add(b);return b;
  }
  FileFinder(string path){
   root=path;Text=root==null?"最近打开  ·  本次会话":"搜索文件和文件夹";
-  Font=Shelf.small;BackColor=Color.FromArgb(23,31,41);ForeColor=Color.White;
+  Font=Shelf.small;BackColor=ShelfTheme.Surface;ForeColor=Color.White;
   StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedDialog;
   MaximizeBox=false;MinimizeBox=false;KeyPreview=true;
   ClientSize=new Size(612,462);
   var label=new Label{Text=root??"仅显示本次通过分类区打开的文件和文件夹，退出后清空",AutoEllipsis=true,ForeColor=muted,UseMnemonic=false};
   label.SetBounds(16,13,580,23);Controls.Add(label);
-  input.SetBounds(18,43,root==null?576:461,28);Controls.Add(input);
+  input.SetBounds(18,43,root==null?576:461,28);Controls.Add(input);ShelfTheme.Field(this,input);
   deep.Text="含子文件夹";deep.Checked=true;deep.Visible=root!=null;deep.SetBounds(490,40,114,28);Controls.Add(deep);
   list.SetBounds(18,82,576,312);list.DrawMode=DrawMode.OwnerDrawFixed;list.ItemHeight=51;
   list.IntegralHeight=false;list.BorderStyle=BorderStyle.None;list.BackColor=panel;list.ForeColor=Color.White;
   list.DrawItem+=DrawRow;Controls.Add(list);
   status.SetBounds(16,410,348,40);status.ForeColor=muted;status.TextAlign=ContentAlignment.MiddleLeft;Controls.Add(status);
   ActionButton("定位原件",372,delegate{Choose(true);});
-  ActionButton("打开",488,delegate{Choose(false);}).BackColor=Color.FromArgb(34,105,153);
+  var open=ActionButton("打开",488,delegate{Choose(false);});open.BackColor=ShelfTheme.Text;open.ForeColor=ShelfTheme.Surface;
   if(root==null){status.Width=231;ActionButton("清空记录",256,delegate{Recent.Clear();Restart();});}
   input.TextChanged+=delegate{Restart();};deep.CheckedChanged+=delegate{Restart();};
   delay.Tick+=delegate{delay.Stop();BeginSearch();};
@@ -1146,17 +1236,17 @@ class SearchForm:Form{
  public SearchForm(){
   Text="桌面速查";Size=new Size(620,530);MinimumSize=Size; MaximumSize=Size;FormBorderStyle=FormBorderStyle.FixedDialog;
   StartPosition=FormStartPosition.CenterScreen;ShowInTaskbar=false;MinimizeBox=MaximizeBox=false;KeyPreview=true;
-  BackColor=Color.FromArgb(26,37,44);ForeColor=Color.White;
+  BackColor=ShelfTheme.Surface;ForeColor=Color.White;
   Font=new Font("Microsoft YaHei UI",10);
   var prompt=new Label(){Text="搜索桌面文件夹、软件和文件",Location=new Point(20,16),Size=new Size(332,26)};
   dirs.Text="只看文件夹";dirs.SetBounds(465,13,120,28);
-  query.SetBounds(20,50,560,32);query.Font=new Font("Microsoft YaHei UI",12);
+  query.SetBounds(20,50,560,32);query.Font=new Font("Microsoft YaHei UI",12);ShelfTheme.Field(this,query);
   list.SetBounds(20,94,560,345);list.BackColor=BackColor;list.ForeColor=ForeColor;list.BorderStyle=BorderStyle.None;list.ItemHeight=34;
   list.DrawMode=DrawMode.OwnerDrawFixed;list.IntegralHeight=false;
   list.DrawItem+=delegate(object s,DrawItemEventArgs ev){
    if(ev.Index<0)return;
    var item=(Entry)list.Items[ev.Index];var r=ev.Bounds;
-   using(var b=new SolidBrush((ev.State&DrawItemState.Selected)!=0?Color.FromArgb(56,83,99):BackColor))ev.Graphics.FillRectangle(b,r);
+   using(var b=new SolidBrush((ev.State&DrawItemState.Selected)!=0?ShelfTheme.Hover:BackColor))ev.Graphics.FillRectangle(b,r);
    TextRenderer.DrawText(ev.Graphics,item.Caption,Font,new Rectangle(10,r.Y,390,34),Color.White,TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
    TextRenderer.DrawText(ev.Graphics,item.Section,Shelf.small,new Rectangle(402,r.Y,r.Width-416,34),Color.LightBlue,TextFormatFlags.Right|TextFormatFlags.VerticalCenter);
   };
@@ -1612,8 +1702,8 @@ class PanelWindow:NativeWindow{
    var b=new Bitmap(width,height,PixelFormat.Format32bppPArgb);
    using(var g=Graphics.FromImage(b)){
     g.ScaleTransform(scale,scale);g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
-    Color accent=Color.FromArgb(255,212,124),sub=Color.FromArgb(196,212,225);
-    Box(g,new RectangleF(1,1,540,754),Color.FromArgb(242,24,36,47),21);
+    Color accent=ShelfTheme.Text,sub=Color.FromArgb(196,212,225);
+    Box(g,new RectangleF(1,1,540,754),Color.FromArgb(244,ShelfTheme.Surface),21);
     Box(g,new RectangleF(16,15,76,32),Color.FromArgb(26,Color.White),10);
     TextAt(g,"‹  返回",smallBold,accent,new Rectangle(16,13,76,34),false);
     var here=Loose?"未分类文件":folderPath==baseFolder?"全部桌面项目":Path.GetFileName(folderPath);
@@ -1724,7 +1814,7 @@ class PanelWindow:NativeWindow{
    }finally{SelectObject(dc,prev);DeleteObject(bitmap);DeleteDC(dc);}
   }
  }
- static GraphicsPath Round(RectangleF r,float rad){
+ public static GraphicsPath Round(RectangleF r,float rad){
   float d=rad*2;var path=new GraphicsPath();
   path.AddArc(r.Left,r.Top,d,d,180,90);path.AddArc(r.Right-d,r.Top,d,d,270,90);
   path.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);path.AddArc(r.Left,r.Bottom-d,d,d,90,90);path.CloseFigure();return path;
@@ -1739,7 +1829,9 @@ class PanelWindow:NativeWindow{
   return new Rectangle(9+74*(i%5),55+86*(i/5),74,82);
  }
  void NewButton(Graphics g,int left,int top,int w,Color accent,string label="新建"){
-  Box(g,new RectangleF(left,top,w,29),Color.FromArgb(hot==37||hot==38?94:41,accent),8);
+  bool raised=hot==37||hot==38;
+  accent=raised?ShelfTheme.Surface:ShelfTheme.Text;
+  ShelfTheme.Tile(g,new RectangleF(left,top,w,29),raised?ShelfTheme.Text:Color.FromArgb(22,Color.White),Color.FromArgb(43,Color.White),8);
   using(var pen=new Pen(accent,1.6f)){
    float x=left+(w-29)/2f;
    g.DrawLine(pen,x-4,top+14,x+4,top+14);g.DrawLine(pen,x,top+10,x,top+18);
@@ -1754,26 +1846,28 @@ class PanelWindow:NativeWindow{
    g.ScaleTransform(scale,scale);g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
    var rect=new RectangleF(1,1,385,235);
    using(var path=Round(rect,20))
-   using(var fill=new LinearGradientBrush(rect,Color.FromArgb(210,28,43,54),Color.FromArgb(214,16,26,31),75f))
+   using(var fill=new LinearGradientBrush(rect,Color.FromArgb(222,34,39,47),Color.FromArgb(227,19,23,29),75f))
    using(var pen=new Pen(Color.FromArgb(65,255,255,255),1)){
     g.FillPath(fill,path);g.DrawPath(pen,path);
    }
    var accent=Group.Accent;
-   Box(g,new RectangleF(20,20,4,17),accent,2);
+   using(var dot=new SolidBrush(accent))g.FillEllipse(dot,17,23,8,8);
    TextAt(g,Group.Name,Shelf.title,hot==20?accent:Color.White,new Rectangle(index==0?29:32,8,index==0?94:114,39),true);
    int nx=index==0?111:134;
-   Box(g,new RectangleF(nx,17,32,22),Color.FromArgb(28,accent),9);
-   TextAt(g,selection.Count>1?"✓"+selection.Count:Group.Items.Count.ToString(),Shelf.small,accent,new Rectangle(nx,16,32,22),false);
+   Box(g,new RectangleF(nx,17,32,22),Color.FromArgb(22,Color.White),7);
+   TextAt(g,selection.Count>1?"✓"+selection.Count:Group.Items.Count.ToString(),Shelf.small,ShelfTheme.Text,new Rectangle(nx,16,32,22),false);
    using(var pen=new Pen(Color.FromArgb(36,255,255,255)))g.DrawLine(pen,18,52,369,52);
-   var soft=Color.FromArgb(212,226,234);
+   var soft=Color.FromArgb(207,214,224);
    if(index==0){
-    Box(g,new RectangleF(147,13,57,29),Color.FromArgb(hot==25?75:36,accent),8);
-    TextAt(g,"原桌面",Shelf.small,accent,new Rectangle(147,12,57,30),false);
+    Box(g,new RectangleF(147,13,57,29),Color.FromArgb(hot==25?50:19,Color.White),8);
+    TextAt(g,"原桌面",Shelf.small,ShelfTheme.Text,new Rectangle(147,12,57,30),false);
     NewButton(g,208,13,55,accent);
+    Box(g,new RectangleF(13,196,362,32),Color.FromArgb(18,Color.White),9);
     for(int j=0;j<5;j++){
      int x=15+j*72;
-     Box(g,new RectangleF(x,198,68,28),Color.FromArgb(hot==(j>=3?42+j:40+j)?66:24,accent),8);
-     TextAt(g,j==0?"全部项目":j==1?"未分类":j==2?"下载":j==3?"最近打开":"原生图标",Shelf.small,accent,new Rectangle(x,197,68,30),false);
+     if(hot==(j>=3?42+j:40+j))Box(g,new RectangleF(x,198,68,28),Color.FromArgb(35,Color.White),7);
+     if(j>0)using(var divider=new Pen(Color.FromArgb(38,Color.White)))g.DrawLine(divider,x-2,205,x-2,219);
+     TextAt(g,j==0?"全部项目":j==1?"未分类":j==2?"下载":j==3?"最近打开":"原生图标",Shelf.small,ShelfTheme.Text,new Rectangle(x,197,68,30),false);
     }
    }
    else NewButton(g,173,13,58,accent,"添加");
@@ -1786,12 +1880,12 @@ class PanelWindow:NativeWindow{
    using(var pen=new Pen(hot==23?accent:soft,1.7f))g.DrawLines(pen,new Point[]{new Point(next-2,22),new Point(next+3,27),new Point(next-2,32)});
    TextAt(g,(Page+1)+(index==0?"/":" / ")+Pages,Shelf.small,soft,new Rectangle(prev+7,9,next-prev-14,36),false);
    if(Group.Items.Count==0 && index!=0){
-    Box(g,new RectangleF(29,75,330,125),Color.FromArgb(hot==38?28:12,accent),14);
+    Box(g,new RectangleF(21,69,346,149),Color.FromArgb(hot==38?22:10,Color.White),12);
     bool inbox=(LinkedFiles.Source(index+6)??LinkedFiles.Source(index))!=null;
     TextAt(g,inbox?"已关联保存目录":"＋  添加文件",Shelf.title,accent,new Rectangle(29,87,330,37),false);
     TextAt(g,inbox?Path.GetFileName(LinkedFiles.Source(index+6)??LinkedFiles.Source(index)):"文档、图片、视频、项目文件，可多选",Shelf.small,soft,new Rectangle(35,124,318,28),false);
-    Box(g,new RectangleF(92,158,205,32),Color.FromArgb(42,accent),10);
-    TextAt(g,inbox?(LinkedFiles.Source(index+6)==null&&LinkedFiles.NewOnly(index)?"等待新文件 · 打开目录":"打开关联目录"):"只显示新下载  ›",Shelf.small,accent,new Rectangle(92,158,205,32),false);
+    Box(g,new RectangleF(92,158,205,32),Color.FromArgb(24,Color.White),8);
+    TextAt(g,inbox?(LinkedFiles.Source(index+6)==null&&LinkedFiles.NewOnly(index)?"等待新文件 · 打开目录":"打开关联目录"):"只显示新下载  ›",Shelf.small,ShelfTheme.Text,new Rectangle(92,158,205,32),false);
    }
    for(int i=0;i<Per && Page*Per+i<Group.Items.Count;i++){
     var e=Group.Items[Page*Per+i];var r=Cell(i);bool hover=hot==i;
@@ -2637,6 +2731,224 @@ static class ShellActions {
  }
 }
 
+// Opt-in by clicking a named group. Never submit a save, type keys, or touch the clipboard.
+// Recognise only a foreground Explorer Save As dialog with a verified filename edit.
+sealed class SaveTargets:Form {
+ [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")]static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")]static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")]static extern IntPtr GetDlgItem(IntPtr h,int id);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern IntPtr FindWindowEx(IntPtr h,IntPtr after,string cls,string title);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetWindowText(IntPtr h,StringBuilder value,int count);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetClassName(IntPtr h,StringBuilder value,int count);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")]static extern IntPtr ReadText(IntPtr h,int msg,IntPtr count,StringBuilder buf,uint flags,uint timeout,out IntPtr result);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")]static extern IntPtr SetText(IntPtr h,int msg,IntPtr arg,string text,uint flags,uint timeout,out IntPtr result);
+ [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr h,out Box box);
+ [StructLayout(LayoutKind.Sequential)]struct Box{public int X,Y,Right,Bottom;}
+ static readonly Func<IntPtr> ActiveDialog=GetForegroundWindow;
+ static SaveTargets bar;
+ static IntPtr dismissed;
+ readonly IntPtr dialog,editor;
+ sealed class Hint:Label {
+  protected override void OnPaint(PaintEventArgs e){
+   TextRenderer.DrawText(e.Graphics,Text,Font,ClientRectangle,ForeColor,TextFormatFlags.SingleLine|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
+  }
+ }
+ readonly Label caption=new Hint();
+ const string instruction="选择一个分类，再点窗口中的「保存」";
+ string selectedDirectory;
+ int check;
+ void VerifySelection(){
+  if(selectedDirectory==null||++check%4!=0)return;
+  var path=Read(editor,1024);
+  if(path!=null&&path.StartsWith(selectedDirectory+"\\",StringComparison.OrdinalIgnoreCase))return;
+  selectedDirectory=null;
+  caption.ForeColor=ShelfTheme.Muted;caption.Text=instruction;tips.SetToolTip(caption,null);
+  foreach(var b in buttons){b.Selected=false;b.Invalidate();}
+ }
+ readonly SaveChoice[] buttons=new SaveChoice[6];
+ int U(int px){return (int)Math.Round(px*Math.Max(1f,Font.Height/17f));}
+ readonly ToolTip tips=new ToolTip();
+
+ bool applying;
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")]static extern IntPtr SelectText(IntPtr h,int msg,IntPtr start,IntPtr end,uint flags,uint timeout,out IntPtr result);
+ static string documents=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+ static string CaptionOf(IntPtr h){
+  var buf=new StringBuilder(128);GetWindowText(h,buf,buf.Capacity);return buf.ToString();
+ }
+ static bool ClassIs(IntPtr h,string cls){
+  var buf=new StringBuilder(72);return GetClassName(h,buf,buf.Capacity)>0&&buf.ToString()==cls;
+ }
+ static string Read(IntPtr h,int max){
+  var buf=new StringBuilder(max);IntPtr length;
+  if(ReadText(h,13,(IntPtr)max,buf,0x23,160,out length)==IntPtr.Zero||length.ToInt64()>=max-1)return null;
+  return buf.ToString();
+ }
+ static IntPtr EditorFor(IntPtr h){
+  if(h==IntPtr.Zero||!IsWindowVisible(h)||IsIconic(h)||!IsWindowEnabled(h)||!ClassIs(h,"#32770"))return IntPtr.Zero;
+  string name=CaptionOf(h).Trim().TrimEnd('.','…').Trim();
+  if(!new[]{"另存为","保存为","图片另存为","文件另存为","保存图片","保存文件","保存图像","Save As","Save Image As","Save File As","Save"}.Contains(name,StringComparer.OrdinalIgnoreCase))return IntPtr.Zero;
+  IntPtr ok=GetDlgItem(h,1);
+  if(ok==IntPtr.Zero||!ClassIs(ok,"Button"))return IntPtr.Zero;
+  var label=(Read(ok,64)??"").Replace("&","").Trim();
+  if(!label.StartsWith("保存")&&!label.Equals("Save",StringComparison.OrdinalIgnoreCase))return IntPtr.Zero;
+  IntPtr view=FindWindowEx(h,IntPtr.Zero,"DUIViewWndClassName",null);
+  if(view==IntPtr.Zero)return IntPtr.Zero;
+  IntPtr host=FindWindowEx(view,IntPtr.Zero,"DirectUIHWND",null);
+  if(host==IntPtr.Zero)return IntPtr.Zero;
+  for(IntPtr sink=FindWindowEx(host,IntPtr.Zero,"FloatNotifySink",null);sink!=IntPtr.Zero;sink=FindWindowEx(host,sink,"FloatNotifySink",null)){
+   IntPtr combo=FindWindowEx(sink,IntPtr.Zero,"ComboBox",null);
+   if(combo==IntPtr.Zero)continue;
+   var edit=GetDlgItem(combo,1001);
+   if(edit!=IntPtr.Zero&&ClassIs(edit,"Edit")&&IsWindowVisible(edit)&&IsWindowEnabled(edit))return edit;
+  }
+  return IntPtr.Zero;
+ }
+ public static string EnsureDirectory(int index){
+  if(index<0||index>=6||Shelf.Groups.Count!=6)throw new ArgumentException("分类尚未就绪。");
+  string bound=DocumentPins.ReadDestination(index);
+  if(bound!=null){
+   if(!Directory.Exists(bound)||(File.GetAttributes(bound)&FileAttributes.ReparsePoint)!=0)
+    throw new IOException("保存目录不可用，请右键分类框更换保存目录。");
+   return bound;
+  }
+  if(String.IsNullOrEmpty(documents)||!Directory.Exists(documents)||documents.StartsWith(@"\\")||
+     new DriveInfo(Path.GetPathRoot(documents)).DriveType!=DriveType.Fixed)throw new IOException("请右键分类框选择本地保存目录。");
+  string root=Path.Combine(documents,"桌面分类框");
+  var safe=new string(Shelf.Groups[index].Name.Select(c=>Path.GetInvalidFileNameChars().Contains(c)?'＿':c).ToArray()).Trim().TrimEnd('.',' ');
+  if(safe.Length==0)safe="分类 "+(index+1);
+  if(System.Text.RegularExpressions.Regex.IsMatch(safe,@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(\.|$)",System.Text.RegularExpressions.RegexOptions.IgnoreCase))safe="分类 "+safe;
+  if((Directory.CreateDirectory(root).Attributes&FileAttributes.ReparsePoint)!=0)throw new IOException("请选择本地普通保存目录。");
+  // Do not adopt or expose an unrelated existing folder with the same name.
+  for(int i=1;i<=100;i++){
+   string title=i==1?safe:safe+" ("+i+")";
+   var dest=Path.Combine(root,title);
+   if(File.Exists(dest)||Directory.Exists(dest))continue;
+   NewFolderDialog.CreateOne(root,title);
+   DocumentPins.SaveDirectory(index,dest);
+   Shelf.RefreshView();LinkedFiles.Poll();
+   return dest;
+  }
+  throw new IOException("重名目录过多，请手动选择保存目录。");
+ }
+ static string Leaf(string value){
+  if(value==null||value.Length>=1023||value.IndexOfAny(new[]{'\r','\n','"','*','?','|','<','>'})>=0)
+   throw new IOException("请先在文件名栏输入一个有效的文件名。");
+  var name=Path.GetFileName(value);
+  if(name=="."||name==".."||name.IndexOfAny(Path.GetInvalidFileNameChars())>=0)throw new IOException("请先检查文件名。");
+  return name;
+ }
+ static string Target(string dir,string file){
+  string dest=Path.Combine(dir,file);
+  if(file.Length==0)dest=dir.TrimEnd('\\')+"\\";
+  if(dest.Length>=255)throw new IOException("目标路径过长，请缩短文件名后重试。");
+  return dest;
+ }
+ void Choose(int index){
+  if(applying)return;
+  applying=true;
+  try{
+   if(dialog!=ActiveDialog()||EditorFor(dialog)!=editor)return;
+   var old=Read(editor,1024);
+   var leaf=Leaf(old);
+   var dir=EnsureDirectory(index);
+   var path=Target(dir,leaf);
+   if(ActiveDialog()!=dialog||EditorFor(dialog)!=editor||old!=Read(editor,1024))return;
+   IntPtr result;
+   if(SelectText(editor,0xb1,IntPtr.Zero,new IntPtr(-1),0x23,200,out result)==IntPtr.Zero||
+      SetText(editor,0xc2,new IntPtr(1),path,0x23,320,out result)==IntPtr.Zero||Read(editor,1024)!=path)
+    throw new IOException("无法填入路径，请右键分类框复制保存路径。");
+
+   selectedDirectory=dir;
+   string shown=dir.Length>37?@"…\"+Path.GetFileName(Path.GetDirectoryName(dir))+"\\"+Path.GetFileName(dir):dir;
+   caption.ForeColor=ShelfTheme.Text;
+   caption.Text=(leaf.Length==0?"补全文件名后保存":"点「保存」确认")+"   ·   "+shown;
+   tips.SetToolTip(caption,dir);
+   for(int i=0;i<6;i++){buttons[i].Selected=i==index;buttons[i].Invalidate();}
+  }catch(Exception ex){
+   caption.ForeColor=Color.LightSalmon;caption.Text=ex.Message;
+  }finally{applying=false;}
+ }
+ protected override bool ShowWithoutActivation{get{return true;}}
+ protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=0x08000080;return p;}}
+ protected override void WndProc(ref Message m){
+  if(m.Msg==0x21){m.Result=(IntPtr)3;return;}
+  base.WndProc(ref m);
+ }
+ protected override void Dispose(bool disposing){if(disposing)tips.Dispose();base.Dispose(disposing);}
+ SaveTargets(IntPtr owner,IntPtr edit){
+  dialog=owner;editor=edit;
+  Text="DesktopShelf.SaveTargets";FormBorderStyle=FormBorderStyle.None;ShowInTaskbar=false;
+  StartPosition=FormStartPosition.Manual;TopMost=true;AutoScaleMode=AutoScaleMode.None;
+  BackColor=ShelfTheme.Surface;Font=Shelf.small;DoubleBuffered=true;
+  caption.Text=instruction;
+  caption.UseMnemonic=false;caption.AutoEllipsis=true;caption.ForeColor=ShelfTheme.Muted;
+  caption.TextAlign=ContentAlignment.MiddleLeft;Controls.Add(caption);
+  for(int i=0;i<6;i++){
+   int k=i;var group=Shelf.Groups[i];
+   var b=buttons[i]=MakeButton(group.Name,group.Accent);
+   b.Click+=delegate{Choose(k);};
+   tips.SetToolTip(b,group.Name+"  ·  "+(LinkedFiles.Source(k+6)??"首次使用时在文档中创建独立目录"));
+  }
+  var close=MakeButton("×",Color.LightGray);
+  close.CloseButton=true;close.AccessibleName="本次隐藏保存栏";close.Name="dismiss";close.BackColor=BackColor;
+  close.Click+=delegate{dismissed=dialog;Hide();};
+  tips.SetToolTip(close,"本次不显示");
+ }
+ SaveChoice MakeButton(string name,Color color){
+  var b=new SaveChoice{Text=name,AccessibleName=name,Accent=color,UseMnemonic=false};
+  Controls.Add(b);return b;
+ }
+ protected override void OnPaint(PaintEventArgs e){
+  var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
+  ShelfTheme.Tile(g,new RectangleF(0,0,Width-1,Height-1),ShelfTheme.Surface,ShelfTheme.Border,12);
+  using(var p=new Pen(ShelfTheme.Text,1.5f){LineJoin=LineJoin.Round,StartCap=LineCap.Round,EndCap=LineCap.Round}){
+   int x=16,y=U(21)-8;
+   g.TranslateTransform(x,y);
+   g.DrawLines(p,new[]{new Point(1,6),new Point(1,1),new Point(7,1),new Point(9,4),new Point(17,4),new Point(17,15),new Point(1,15),new Point(1,13)});
+   g.DrawLine(p,0,10,10,10);g.DrawLines(p,new[]{new Point(7,7),new Point(10,10),new Point(7,13)});
+   g.ResetTransform();
+  }
+  TextRenderer.DrawText(g,"存到分类框",ShelfTheme.Emphasis,new Rectangle(39,0,U(94),U(42)),ShelfTheme.Text,TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine);
+ }
+ void Place(){
+  Box frame;if(!GetWindowRect(dialog,out frame))return;
+  var work=Screen.FromHandle(dialog).WorkingArea;
+  int width=Math.Min(work.Width,Math.Max(U(380),Math.Min(U(760),frame.Right-frame.X-16)));
+  int cols=width<U(624)?3:6;
+  int height=U(cols==3?132:90);
+  int left=Math.Max(work.Left,Math.Min(work.Right-width,(frame.X+frame.Right-width)/2));
+  int top=frame.Bottom+2;
+  if(top+height>work.Bottom)top=frame.Y-height-2;
+  if(top<work.Top)top=Math.Max(work.Top,Math.Min(work.Bottom-height,frame.Y+93));
+  var target=new Rectangle(left,top,width,height);
+  if(Bounds!=target){
+   if(Size!=target.Size)using(var path=PanelWindow.Round(new RectangleF(0,0,width,height),12))Region=new Region(path);
+   Bounds=target;
+   int x=39+U(90);
+   caption.SetBounds(x,0,width-x-U(42),U(42));Controls["dismiss"].SetBounds(width-U(37),U(7),U(28),U(28));
+   int stride=(width-16)/cols;
+   for(int i=0;i<6;i++)buttons[i].SetBounds(10+(i%cols)*stride,U(42+(i/cols)*42),stride-5,U(37));
+   Invalidate();
+  }
+  if(!Visible)Show();
+ }
+ public static void Dismiss(){if(bar!=null){bar.Dispose();bar=null;}}
+ public static void Tick(){
+  if(bar!=null&&bar.applying)return;
+  try{
+   var h=ActiveDialog();
+   if(dismissed!=IntPtr.Zero&&!IsWindowVisible(dismissed))dismissed=IntPtr.Zero;
+   if(h==IntPtr.Zero||h==dismissed||Shelf.ShowingIcons||Shelf.Groups.Count!=6){Dismiss();return;}
+   if(bar!=null&&bar.dialog==h&&IsWindowVisible(h)&&IsWindowVisible(bar.editor)&&IsWindowEnabled(h)&&!IsIconic(h)){bar.VerifySelection();bar.Place();return;}
+   Dismiss();
+   var edit=EditorFor(h);if(edit==IntPtr.Zero)return;
+   bar=new SaveTargets(h,edit);bar.Place();
+  }catch{Dismiss();}
+ }
+}
+
 sealed class Feedback:Form {
  static Feedback active;
  readonly Timer expiry=new Timer();
@@ -2653,7 +2965,7 @@ sealed class Feedback:Form {
   a.StartPosition=FormStartPosition.Manual;a.ClientSize=new Size(384,54);
   var r=Screen.PrimaryScreen.WorkingArea;
   a.Location=new Point(r.Left+(r.Width-a.Width)/2,r.Top+62);
-  a.BackColor=Color.FromArgb(24,36,47);a.Opacity=.97;
+  a.BackColor=ShelfTheme.Surface;a.Opacity=.97;
   using(var path=new GraphicsPath()){
    path.AddArc(0,0,28,28,180,90);path.AddArc(356,0,28,28,270,90);
    path.AddArc(356,26,28,28,0,90);path.AddArc(0,26,28,28,90,90);path.CloseFigure();a.Region=new Region(path);
@@ -2661,7 +2973,7 @@ sealed class Feedback:Form {
   var caption=new Label{Text=text,UseMnemonic=false,Font=Shelf.small,ForeColor=Color.White,TextAlign=ContentAlignment.MiddleLeft};
   caption.SetBounds(19,0,invoke==null?350:274,54);a.Controls.Add(caption);
   if(invoke!=null){
-   var button=new Button{Text=action,Cursor=Cursors.Hand,TabStop=false,FlatStyle=FlatStyle.Flat,Font=Shelf.small,TextAlign=ContentAlignment.MiddleCenter,BackColor=Color.FromArgb(60,70,75),ForeColor=Color.FromArgb(255,212,124)};
+   var button=new ShelfButton{Text=action,Cursor=Cursors.Hand,TabStop=false,FlatStyle=FlatStyle.Flat,Font=Shelf.small,TextAlign=ContentAlignment.MiddleCenter,BackColor=Color.FromArgb(60,70,75),ForeColor=ShelfTheme.Text};
    button.FlatAppearance.BorderSize=0;button.SetBounds(298,11,70,32);button.Click+=delegate{Dismiss();Shelf.Guard(invoke);};a.Controls.Add(button);
   }
   if(duration>0){a.expiry.Interval=duration;a.expiry.Tick+=delegate{if(active==a)Dismiss();};a.expiry.Start();}

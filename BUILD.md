@@ -40,6 +40,14 @@ python package.py out\DesktopShelf.exe source\PixelPerch\target\release\pixelper
 if ($LASTEXITCODE) { throw 'Test build failed' }
 & .\out\ShelfRegression.exe
 if ($LASTEXITCODE) { throw 'Regression failed' }
+# 交互式 Windows 会话中测试。只对测试子进程或自身的临时对话框操作。
+& $cs /nologo /optimize+ /platform:x64 /target:exe /codepage:65001 /out:out\SaveAsDialog.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll tests\SaveAsDialog.cs
+if ($LASTEXITCODE) { throw 'Save dialog test build failed' }
+Push-Location out
+try {
+    & .\SaveAsDialog.exe
+    if ($LASTEXITCODE) { throw 'Save dialog test failed' }
+} finally { Pop-Location }
 Push-Location source\PixelPerch
 try {
     cargo test --locked --bin pixelperch -- wallpaper:: net::tests:: taskbar::drop:: --test-threads=1
