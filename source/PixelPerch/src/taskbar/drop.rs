@@ -45,6 +45,7 @@ pub(super) struct DragOver {
 struct Target {
     hwnd: isize,
     /// The drag carries files; some could be pinned; all could be recycled.
+    shelf_doc: AtomicBool,
     has_files: AtomicBool,
     can_pin: AtomicBool,
     can_recycle: AtomicBool,
@@ -71,6 +72,16 @@ pub fn dropped_files(data: &IDataObject) -> Vec<String> {
     }
 }
 
+// A private DesktopShelf drag carries no paths. Only return a bin hit to
+// the source. DesktopShelf confirms and recycles the document itself.
+fn shelf_document(data: &IDataObject) -> bool {
+    unsafe {
+        let fmt = windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("DesktopShelf.RecycleDocument.v1"));
+        fmt != 0 && data.QueryGetData(&FORMATETC { cfFormat: fmt as u16, ..hdrop_format() }).is_ok()
+            && data.QueryGetData(&hdrop_format()).is_err()
+    }
+}
+
 impl Target {
     fn over(&self, pt: &POINTL) -> DROPEFFECT {
         let hwnd = HWND(self.hwnd as *mut _);
@@ -86,9 +97,11 @@ impl Target {
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let files = data.as_ref().map(dropped_files).unwrap_or_default();
+        let shelf_doc = files.is_empty() && data.as_ref().is_some_and(shelf_document);
+        self.shelf_doc.store(shelf_doc, Ordering::Relaxed);
         self.has_files.store(!files.is_empty(), Ordering::Relaxed);
         self.can_pin.store(pinnable(&files).next().is_some(), Ordering::Relaxed);
-        self.can_recycle.store(bin::takes(&files), Ordering::Relaxed);
+        self.can_recycle.store(shelf_doc || bin::takes(&files), Ordering::Relaxed);
         self.set(effect, pt);
         Ok(())
     }
@@ -107,6 +120,15 @@ impl IDropTarget_Impl for Target_Impl {
 
     fn Drop(&self, data: Ref<IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let agreed = self.set(effect, pt);
+        if self.shelf_doc.swap(false, Ordering::Relaxed) {
+            run(Deferred::DragLeft(self.hwnd));
+            if let Some(e) = unsafe { effect.as_mut() } {
+                *e = if agreed == DROPEFFECT_MOVE && data.as_ref().is_some_and(shelf_document) {
+                    DROPEFFECT_MOVE
+                } else { DROPEFFECT_NONE };
+            }
+            return Ok(());
+        }
         let files = data.as_ref().map(dropped_files).unwrap_or_default();
         let hwnd = HWND(self.hwnd as *mut _);
         enter(|slot| {
@@ -150,7 +172,7 @@ fn reported(done: DROPEFFECT) -> DROPEFFECT {
 
 /// Lets `hwnd` take drags.
 pub(super) fn accept(hwnd: HWND) {
-    let target: IDropTarget = Target { hwnd: hwnd.0 as isize, has_files: AtomicBool::new(false), can_pin: AtomicBool::new(false), can_recycle: AtomicBool::new(false) }.into();
+    let target: IDropTarget = Target { hwnd: hwnd.0 as isize, shelf_doc: AtomicBool::new(false), has_files: AtomicBool::new(false), can_pin: AtomicBool::new(false), can_recycle: AtomicBool::new(false) }.into();
     if let Err(e) = unsafe { RegisterDragDrop(hwnd, &target) } {
         log::debug(&format!("taskbar: no drops: {e}"));
     }
@@ -235,6 +257,7 @@ impl Host {
             return if carried.can_pin { DROPEFFECT_LINK } else { DROPEFFECT_NONE };
         };
         let Some(group) = self.bar_groups(i).get(g).cloned() else { return DROPEFFECT_NONE };
+        if !carried.files && carried.can_recycle { return DROPEFFECT_NONE; }
         self.spring(i, &group);
         if carried.files { DROPEFFECT_COPY } else { DROPEFFECT_NONE }
     }

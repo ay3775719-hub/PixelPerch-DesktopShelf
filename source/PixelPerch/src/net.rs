@@ -22,7 +22,25 @@ fn parse_json(body: &[u8]) -> Option<serde_json::Value> {
     serde_json::from_slice(body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body)).ok()
 }
 
-pub struct Net(HttpClient);
+pub struct Net(HttpClient, Option<std::time::Instant>);
+
+// Optional absolute budget shared by headers, stream setup and every body read.
+// Only wallpaper workers opt in. Other callers still use the regular WinRT join.
+macro_rules! wait_http {
+    ($deadline:expr, $request:expr) => {{
+        let op = $request?;
+        if let Some(end) = $deadline {
+            while op.Status()?.0 == 0 {
+                if std::time::Instant::now() >= end {
+                    let _ = op.Cancel();
+                    return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80072EE2u32 as i32)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+        }
+        op.join()?
+    }};
+}
 
 impl Net {
     pub fn new() -> Result<Net> {
@@ -37,7 +55,11 @@ impl Net {
         cache.SetWriteBehavior(HttpCacheWriteBehavior::NoCache)?;
         let client = HttpClient::Create(&filter)?;
         client.DefaultRequestHeaders()?.UserAgent()?.TryParseAdd(&HSTRING::from(USER_AGENT))?;
-        Ok(Net(client))
+        Ok(Net(client, None))
+    }
+
+    pub fn limit(&mut self, seconds: u64) {
+        self.1 = Some(std::time::Instant::now() + std::time::Duration::from_secs(seconds));
     }
 
     /// At most `MAX_JSON` bytes are read: every answer we ask for is far
@@ -54,7 +76,7 @@ impl Net {
     /// The answer's bytes, when there are at most `most` of them.
     pub fn bytes_up_to(&self, url: &str, most: u32) -> Result<Option<Vec<u8>>> {
         // Only the headers first: the body is read below, a piece at a time.
-        let resp = self.0.GetWithOptionAsync(&Uri::CreateUri(&HSTRING::from(url))?, HttpCompletionOption::ResponseHeadersRead)?.join()?;
+        let resp = wait_http!(self.1, self.0.GetWithOptionAsync(&Uri::CreateUri(&HSTRING::from(url))?, HttpCompletionOption::ResponseHeadersRead));
         if !resp.IsSuccessStatusCode()? {
             return Ok(None);
         }
@@ -63,11 +85,11 @@ impl Net {
         if said.is_some_and(|n| n > u64::from(most)) {
             return Ok(None);
         }
-        let reader = DataReader::CreateDataReader(&resp.Content()?.ReadAsInputStreamAsync()?.join()?)?;
+        let reader = DataReader::CreateDataReader(&wait_http!(self.1, resp.Content()?.ReadAsInputStreamAsync()))?;
         reader.SetInputStreamOptions(InputStreamOptions::Partial)?;
         read_capped(
             || {
-                let n = reader.LoadAsync(PIECE)?.join()?;
+                let n = wait_http!(self.1, reader.LoadAsync(PIECE));
                 let mut piece = vec![0u8; n as usize];
                 reader.ReadBytes(&mut piece)?;
                 Ok(piece)
@@ -123,6 +145,23 @@ pub fn url_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_wallpaper_request_is_cancelled() {
+        struct Pending(std::cell::Cell<bool>);
+        impl Pending {
+            #[allow(non_snake_case)] fn Status(&self) -> Result<(i32,)> { Ok((0,)) }
+            #[allow(non_snake_case)] fn Cancel(&self) { self.0.set(true); }
+            fn join(&self) -> Result<()> { panic!("must not wait forever") }
+        }
+        fn slow(op: &Pending) -> Result<()> {
+            wait_http!(Some(std::time::Instant::now()), Ok::<_,windows::core::Error>(op));
+            Ok(())
+        }
+        let p = Pending(std::cell::Cell::new(false));
+        assert_eq!(slow(&p).unwrap_err().code().0 as u32, 0x80072EE2);
+        assert!(p.0.get());
+    }
 
     #[test]
     fn json_is_read_with_or_without_a_byte_order_mark() {

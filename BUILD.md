@@ -5,8 +5,10 @@
 ```powershell
 New-Item -ItemType Directory -Path out -Force | Out-Null
 $cs = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $cs /nologo /optimize+ /platform:x64 /target:winexe /win32manifest:source\DesktopShelf\shelf.manifest /out:out\DesktopShelf.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll source\DesktopShelf\DesktopShelf.cs
+& $cs /nologo /optimize+ /platform:x64 /target:winexe /win32manifest:source\DesktopShelf\shelf.manifest /out:out\DesktopShelf.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.IO.Compression.dll source\DesktopShelf\DesktopShelf.cs
 if ($LASTEXITCODE) { throw 'DesktopShelf build failed' }
+& $cs /nologo /optimize+ /target:winexe /platform:x64 /out:out\检查更新.exe /r:System.Windows.Forms.dll /r:System.IO.Compression.dll source\PortableUpdate.cs
+if ($LASTEXITCODE) { throw 'Updater build failed' }
 Push-Location source\PixelPerch
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = @('-C','target-feature=+crt-static',"--remap-path-prefix=$($PWD.Path)=project","--remap-path-prefix=$env:USERPROFILE=profile") -join [char]31
@@ -18,6 +20,8 @@ try {
 }
 python package.py out\DesktopShelf.exe source\PixelPerch\target\release\pixelperch.exe out\PixelPerch-DesktopShelf-win-x64.zip
 ```
+
+发布前将 portable/版本.txt 设为与标签一致且递增的 v主.次.补丁-shelf.序号。每次发布同时提供同名 ZIP 和 .zip.sha256，设为最新正式版。更新程序仅替换白名单中的两个主程序、启动脚本、说明、许可和版本文件。若要升级更新器本身，请解压新包并复制新版检查更新.exe。
 
 建议使用新的构建会话。若设置过自定义 CARGO_HOME 或 CARGO_TARGET_DIR，请一并重映射路径，并按实际产物修改最后一行。打包脚本只读取指定的两个 EXE、默认模板及上游许可，拒绝覆盖已有的输出 ZIP。发布前检查压缩包内容、签名状态和嵌入路径。
 

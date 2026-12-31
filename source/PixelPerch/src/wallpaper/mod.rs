@@ -345,11 +345,14 @@ fn todays(net: &Net, section: Section, size: (u32, u32)) -> Result<Listed, Strin
 }
 
 fn look_for_new(tx: &EventSender, section: Section, known: &Listed) -> Result<(), String> {
-    let net = Net::new().map_err(|_| OFFLINE)?;
+    let mut net = Net::new().map_err(|_| OFFLINE)?;
+    net.limit(8);
     let new = todays(&net, section, screen_size())?;
     if new.pictures != known.pictures {
         send(tx, News::Pictures(section, new.pictures.clone()));
     }
+    let mut failures = 0;
+    let mut incomplete = false;
     for p in &new.pictures {
         let small = small_file(&p.id);
         if small.exists() {
@@ -358,12 +361,22 @@ fn look_for_new(tx: &EventSender, section: Section, known: &Listed) -> Result<()
             }
             continue;
         }
+        net.limit(5);
         let got = fetched(&net, &p.id, THUMB, true).and_then(|b| write_whole(&small, &b).map_err(|e| e.to_string()));
         match got {
-            Ok(()) => send_thumb(tx, Pick::Picture(p.id.clone()), &small),
-            Err(e) => log::debug(&e),
+            Ok(()) => {
+                failures = 0;
+                send_thumb(tx, Pick::Picture(p.id.clone()), &small);
+            }
+            Err(e) => {
+                log::debug(&e);
+                incomplete = true;
+                failures += 1;
+                if failures >= 2 { break; }
+            }
         }
     }
+    if incomplete { return Err(OFFLINE.into()); }
     // Not while a picture is being put up.
     let _one = JOB.lock().unwrap_or_else(|e| e.into_inner());
     tidy(&desk::now().unwrap_or_default());
@@ -450,7 +463,7 @@ pub fn choose(tx: EventSender, pick: Pick, size: (u32, u32)) {
         let _one = JOB.lock().unwrap_or_else(|e| e.into_inner());
         let done = match &pick {
             Pick::Yours => put_back(),
-            Pick::Picture(id) => Net::new().map_err(|_| OFFLINE.to_string()).and_then(|net| put_up(&net, id, size).map(|_| ())),
+            Pick::Picture(id) => Net::new().map_err(|_| OFFLINE.to_string()).and_then(|mut net| { net.limit(35); put_up(&net, id, size).map(|_| ()) }),
         };
         if done.is_ok() {
             after_change(&tx);
@@ -584,6 +597,24 @@ mod tests {
         assert_eq!(asked.get(), 4);
         assert!(!settled(|s| all_show(s, new), || vec![slot("")], Duration::from_millis(60)));
         assert!(!all_show(&[], new));
+    }
+
+    #[test]
+    #[ignore]
+    fn portable_wallpaper_probe() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let mut net = Net::new().unwrap();
+        let mut worked = 0;
+        for section in [Section::Calm, Section::Today, Section::Photos] {
+            net.limit(8);
+            let now = Instant::now();
+            let got = sources::fetch(&net, section, Day::today().number(), screen_size());
+            net.limit(5);
+            let preview = got.as_ref().ok().and_then(|v| v.first()).and_then(|p| fetched(&net, &p.id, THUMB, true).ok()).and_then(|b| decode_pixels(&b, THUMB.0).ok());
+            println!("{section:?} {:?} preview={} {:?}", got.as_ref().map(|v| v.len()), preview.is_some(), now.elapsed());
+            if preview.is_some() {worked += 1;}
+        }
+        assert!(worked > 0);
     }
 
     /// By hand: `cargo test every_section_gives_pictures -- --ignored --nocapture`.

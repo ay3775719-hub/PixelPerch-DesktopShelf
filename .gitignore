@@ -9,6 +9,7 @@
 *.lnk
 *.tmp
 *.pre-v4
+**/分类自定义.txt
 **/已移出.txt
 **/check.txt
 **/preview.png

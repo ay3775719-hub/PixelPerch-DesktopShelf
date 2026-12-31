@@ -1,5 +1,6 @@
 ﻿using System;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Diagnostics;
 using System.Collections.Generic;
@@ -15,22 +16,344 @@ using Timer=System.Windows.Forms.Timer;
 
 class Entry {
  public string Full,Name,Label,Section;
- public bool Folder,Broken;
- public string Caption { get {return Name+(Broken?"   ·  目标未找到":"");} }
+ public bool Folder,Broken,Document;
+ public string Caption { get {return (Document && Label!=Path.GetFileNameWithoutExtension(Name)?Label+"  ·  "+Name:Name)+(Broken?"   ·  目标未找到":"");} }
  public bool Match(string s){return (Name+" "+Label+" "+Section).IndexOf(s,StringComparison.OrdinalIgnoreCase)>=0;}
  public void Run(){
   try {
+   if(Document){
+    var path=DocumentPins.Resolve(Full);
+    if(path!=null)Shelf.Launch(path);
+    else if(MessageBox.Show("文件可能已改名、移动或暂时离线。要重新定位原件吗？",Name,MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes)DocumentPins.Locate(Full);
+    return;
+   }
    if(Broken && Shelf.MissingTarget(Full)) throw new IOException("这个快捷方式指向的位置已不存在，请检查原快捷方式。");
    if(Folder)Shelf.OpenFolder(Full);else Shelf.Launch(Full);
   }catch(Exception e){ MessageBox.Show(e.Message,Name,MessageBoxButtons.OK,MessageBoxIcon.Information); }
  }
 }
 class Section {
- public string Name;
+ public string Name,Original;
  public Color Accent;
  public List<Entry> Items=new List<Entry>();
  public Section(string s,string color){Name=s;Accent=ColorTranslator.FromHtml(color);}
 }
+// Per-user references only. The portable package never includes this file.
+[ComVisible(true),Guid("04B0F1A7-9490-44BC-96E1-4296A31252E2"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IRecycleSink {
+ void StartOperations();void FinishOperations(int result);
+ void PreRenameItem(uint flags,IntPtr item,IntPtr name);
+ void PostRenameItem(uint flags,IntPtr item,IntPtr name,int hr,IntPtr created);
+ void PreMoveItem(uint flags,IntPtr item,IntPtr dir,IntPtr name);
+ void PostMoveItem(uint flags,IntPtr item,IntPtr dir,IntPtr name,int hr,IntPtr created);
+ void PreCopyItem(uint flags,IntPtr item,IntPtr dir,IntPtr name);
+ void PostCopyItem(uint flags,IntPtr item,IntPtr dir,IntPtr name,int hr,IntPtr created);
+ [PreserveSig]int PreDeleteItem(uint flags,IntPtr item);
+ void PostDeleteItem(uint flags,IntPtr item,int hr,IntPtr created);
+ void PreNewItem(uint flags,IntPtr dir,IntPtr name);
+ void PostNewItem(uint flags,IntPtr dir,IntPtr name,IntPtr template,uint attrs,int hr,IntPtr created);
+ void UpdateProgress(uint total,uint done);void ResetTimer();void PauseTimer();void ResumeTimer();
+}
+[ComVisible(true),ClassInterface(ClassInterfaceType.None)]
+public sealed class RecycleGuard:IRecycleSink {
+ readonly string path,key;
+ public bool Completed;
+ public RecycleGuard(string path,string key){this.path=path;this.key=key;}
+ public void StartOperations(){} public void FinishOperations(int result){}
+ public void PreRenameItem(uint flags,IntPtr item,IntPtr name){}
+ public void PostRenameItem(uint flags,IntPtr item,IntPtr name,int hr,IntPtr created){}
+ public void PreMoveItem(uint flags,IntPtr item,IntPtr dir,IntPtr name){}
+ public void PostMoveItem(uint flags,IntPtr item,IntPtr dir,IntPtr name,int hr,IntPtr created){}
+ public void PreCopyItem(uint flags,IntPtr item,IntPtr dir,IntPtr name){}
+ public void PostCopyItem(uint flags,IntPtr item,IntPtr dir,IntPtr name,int hr,IntPtr created){}
+ public int PreDeleteItem(uint flags,IntPtr item){
+  // TSF_DELETE_RECYCLE_IF_POSSIBLE. Veto any non-recycling transfer.
+  return (flags&0x80)!=0&&!String.IsNullOrEmpty(key)&&Cleanup.Identity(path)==key?0:unchecked((int)0x80004004);
+ }
+ public void PostDeleteItem(uint flags,IntPtr item,int hr,IntPtr created){Completed=hr>=0&&created!=IntPtr.Zero;}
+ public void PreNewItem(uint flags,IntPtr dir,IntPtr name){}
+ public void PostNewItem(uint flags,IntPtr dir,IntPtr name,IntPtr template,uint attrs,int hr,IntPtr created){}
+ public void UpdateProgress(uint total,uint done){} public void ResetTimer(){} public void PauseTimer(){} public void ResumeTimer(){}
+}
+static class OriginalDocument {
+ [ComImport,Guid("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+ interface FileOperation {
+  void Advise(IntPtr sink,out uint cookie);void Unadvise(uint cookie);void SetOperationFlags(uint flags);
+  void SetProgressMessage(IntPtr s);void SetProgressDialog(IntPtr dialog);void SetProperties(IntPtr props);void SetOwnerWindow(IntPtr hwnd);
+  void ApplyPropertiesToItem(IntPtr item);void ApplyPropertiesToItems(IntPtr items);
+  void RenameItem(IntPtr item,IntPtr name,IntPtr sink);void RenameItems(IntPtr items,IntPtr name);
+  void MoveItem(IntPtr item,IntPtr dest,IntPtr name,IntPtr sink);void MoveItems(IntPtr items,IntPtr dest);
+  void CopyItem(IntPtr item,IntPtr dest,IntPtr name,IntPtr sink);void CopyItems(IntPtr items,IntPtr dest);
+  void DeleteItem(IntPtr item,[MarshalAs(UnmanagedType.Interface)]IRecycleSink sink);void DeleteItems(IntPtr items);
+  void NewItem(IntPtr dir,uint attrs,IntPtr name,IntPtr template,IntPtr sink);
+  void PerformOperations();void GetAnyOperationsAborted([MarshalAs(UnmanagedType.Bool)]out bool aborted);
+ }
+ [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,PreserveSig=false)]
+ static extern void SHCreateItemFromParsingName(string path,IntPtr context,ref Guid iid,out IntPtr item);
+ public const string DragFormat="DesktopShelf.RecycleDocument.v1";
+ public static string Check(string path){
+  if(!DocumentPins.Accepts(path)||path.StartsWith(@"\\")||Path.GetFullPath(path)!=path||path.IndexOf(':',2)>=0||
+    path.Split('\\').Any(q=>String.Equals(q,"$Recycle.Bin",StringComparison.OrdinalIgnoreCase)||q.EndsWith(" ")||q.EndsWith("."))||
+    !File.Exists(path)||new DriveInfo(Path.GetPathRoot(path)).DriveType!=DriveType.Fixed||
+    (File.GetAttributes(path)&(FileAttributes.ReparsePoint|FileAttributes.System|FileAttributes.Directory))!=0)
+   throw new IOException("无法确认本地原件。请重新定位文档，或用资源管理器操作。");
+  for(var dir=Directory.GetParent(path);dir!=null;dir=dir.Parent)
+   if((dir.Attributes&FileAttributes.ReparsePoint)!=0)throw new IOException("链接目录请用资源管理器操作。");
+  var id=Cleanup.Identity(path);
+  if(id.Length==0)throw new IOException("无法确认文件身份，请在资源管理器中操作。");
+  return id;
+ }
+ public static void Verify(string path,string key){
+  if(Check(path)!=key)throw new IOException("文件已经变化，已取消操作。请刷新后重试。");
+ }
+ public static bool Recycle(string path,string key,Func<string,bool> confirm){
+  Verify(path,key);
+  if(!confirm(path))return false;
+  Verify(path,key);
+  var op=(FileOperation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("3AD05575-8857-4850-9277-11B85BDB8E09")));
+  var sink=new RecycleGuard(path,key);
+  IntPtr item=IntPtr.Zero;
+  try{
+   Guid iid=new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+   SHCreateItemFromParsingName(path,IntPtr.Zero,ref iid,out item);
+   // RECYCLEONDELETE, ADDUNDORECORD, ALLOWUNDO, NOERRORUI, NOCONFIRMATION, SILENT.
+   op.SetOperationFlags(0x80000|0x20000000|0x40|0x400|0x10|4);
+   op.DeleteItem(item,sink);op.PerformOperations();
+   bool cancelled;op.GetAnyOperationsAborted(out cancelled);
+   if(cancelled||!sink.Completed||File.Exists(path))throw new IOException("未确认文件进入回收站，请检查原位置和回收站。");
+  }finally{
+   if(item!=IntPtr.Zero)Marshal.Release(item);
+   Marshal.ReleaseComObject(op);
+  }
+  try{DocumentPins.Unpin(path);}finally{Shelf.RefreshView();}
+  return true;
+ }
+ public static void Ask(string path,string key){
+  if(Recycle(path,key,p=>MessageBox.Show("将以下原文件移到 Windows 回收站？\r\n\r\n"+p+"\r\n\r\n这会删除磁盘原件。只想隐藏入口，请取消并选择「从分类区移出」。","删除原文件",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes))
+   Feedback.ShowNote("已移到回收站，可从中还原","查看回收站",delegate{Process.Start("explorer.exe","shell:RecycleBinFolder");},5500);
+ }
+ public static string Rename(string path,string key,string name){
+  Verify(path,key);
+  string ext=Path.GetExtension(path);
+  if(name.EndsWith(ext,StringComparison.OrdinalIgnoreCase))name=name.Substring(0,name.Length-ext.Length);
+  if(String.IsNullOrWhiteSpace(name)||name.EndsWith(".")||name.EndsWith(" ")||name.StartsWith("~$")||
+     name.IndexOfAny(Path.GetInvalidFileNameChars())>=0||
+     System.Text.RegularExpressions.Regex.IsMatch(name.Split('.')[0].TrimEnd().ToUpperInvariant(),@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$"))
+   throw new ArgumentException("请输入有效文件名，不要包含路径、保留名或特殊符号。");
+  string dest=Path.Combine(Path.GetDirectoryName(path),name+ext);
+  if(dest==path)return path;
+  if(name.Length+ext.Length>255||dest.Length>=260)throw new IOException("名称或路径太长，请缩短。");
+  if(Directory.Exists(dest)||(File.Exists(dest)&&Cleanup.Identity(dest)!=key))throw new IOException("已存在同名项目，请换个名称。");
+  DocumentPins.RenameFile(path,dest,key);
+  return dest;
+ }
+ public static void Edit(string path,string key){
+  Verify(path,key);
+  LabelEditor.Edit("重命名原文件 · "+Path.GetFileName(path),"将修改磁盘上的文件名，自动保留 "+Path.GetExtension(path)+" 扩展名。",Path.GetFileNameWithoutExtension(path),255,delegate(string name){
+   Rename(path,key,name);
+   if(Shelf.Browser!=null&&Shelf.Browser.Alive)Shelf.Browser.RefreshFolder();
+  });
+ }
+}
+
+
+
+static class DocumentPins {
+ public static void Unpin(string path){
+  var s=Read();
+  if(s.Pins.RemoveAll(p=>cmp.Equals(path,p.Path))>0)Save(s);
+ }
+ public static void RenameFile(string path,string dest,string key){
+  var s=Read();
+  var pin=s.Pins.FirstOrDefault(p=>cmp.Equals(path,p.Path));
+  if(s.Pins.Any(p=>p!=pin&&cmp.Equals(p.Path,dest)))throw new IOException("此名称已有文档入口，请换一个。");
+  OriginalDocument.Verify(path,key);
+  File.Move(path,dest);
+  if(pin==null)return;
+  pin.Path=dest;pin.Id=key;
+  try{Save(s);}
+  catch{
+   if(!File.Exists(path)&&Cleanup.Identity(dest)==key)File.Move(dest,path);
+   throw;
+  }
+ }
+
+ public static string Storage=Path.Combine(Shelf.Home,"分类自定义.txt");
+ public const string Filters="*.doc;*.docx;*.docm;*.dot;*.dotx;*.xls;*.xlsx;*.xlsm;*.xlsb;*.ppt;*.pptx;*.pptm;*.pdf;*.wps;*.et;*.dps;*.csv;*.txt;*.rtf;*.md;*.odt;*.ods;*.odp;*.tsv";
+ static readonly StringComparer cmp=StringComparer.OrdinalIgnoreCase;
+ static readonly HashSet<string> types=new HashSet<string>(Filters.Split(';').Select(s=>s.Substring(1)),cmp);
+ public static bool Accepts(string path){
+  try{return !String.IsNullOrWhiteSpace(path)&&Path.IsPathRooted(path)&&!Path.GetFileName(path).StartsWith("~$")&&types.Contains(Path.GetExtension(path));}
+  catch{return false;}
+ }
+ sealed class Pin {
+  public int Group;
+  public string Path,Label,Id;
+ }
+ sealed class Settings {
+  public string[] Names=new string[6];
+  public Dictionary<string,int> Apps=new Dictionary<string,int>(cmp);
+  public List<Pin> Pins=new List<Pin>();
+ }
+ static Settings Read(){
+  var s=new Settings();
+  if(!File.Exists(Storage))return s;
+  foreach(var line in File.ReadAllLines(Storage,Encoding.UTF8)){
+   var a=line.Split('\t');int i;
+   if(a.Length<3||!Int32.TryParse(a[1],out i)||i<0||i>=6)continue;
+   if(a[0]=="G"&&a[2].Trim().Length>0)s.Names[i]=a[2];
+   if(a[0]=="A"&&a[2].Length>0)s.Apps[a[2]]=i;
+   if(a[0]=="D"&&Accepts(a[2])&&!s.Pins.Any(p=>cmp.Equals(p.Path,a[2])))
+    s.Pins.Add(new Pin{Group=i,Path=a[2],Label=a.Length>3?a[3]:"",Id=a.Length>4?a[4]:""});
+  }
+  return s;
+ }
+ static void Save(Settings s){
+  var lines=new List<string>();
+  for(int i=0;i<6;i++)if(!String.IsNullOrEmpty(s.Names[i]))lines.Add("G\t"+i+"\t"+s.Names[i]);
+  lines.AddRange(s.Apps.Select(a=>"A\t"+a.Value+"\t"+a.Key));
+  lines.AddRange(s.Pins.Select(p=>"D\t"+p.Group+"\t"+p.Path+"\t"+p.Label+"\t"+p.Id));
+  string tmp=Storage+"."+Guid.NewGuid().ToString("N")+".tmp";
+  try{
+   File.WriteAllLines(tmp,lines,Encoding.UTF8);
+   if(File.Exists(Storage))File.Replace(tmp,Storage,null);else File.Move(tmp,Storage);
+  }finally{if(File.Exists(tmp))File.Delete(tmp);}
+ }
+ public static void MoveApp(string path,int to){
+  if(to<0||to>=6||!Shelf.Groups.SelectMany(g=>g.Items).Any(e=>!e.Document&&!e.Folder&&cmp.Equals(path,e.Full)))
+   throw new ArgumentException("快捷方式已变化，请刷新分类区。");
+  var s=Read();s.Apps.Remove(path);s.Apps.Add(path,to);Save(s);
+ }
+ // Never match on similar file names. Look in the original folder only.
+ static string LocalId(string path){
+  try{
+   if(!path.StartsWith(@"\\")&&new DriveInfo(Path.GetPathRoot(path)).DriveType==DriveType.Fixed)
+    return Cleanup.Identity(path);
+  }catch{}
+  return "";
+ }
+ static bool RefreshPath(Settings s,Pin p){
+  string current=LocalId(p.Path);
+  if(p.Id==current)return false;
+  if(String.IsNullOrEmpty(p.Id)){
+   if(current.Length==0)return false;
+   p.Id=current;return true;
+  }
+  if(p.Path.StartsWith(@"\\"))return false;
+  try{
+   var dir=Path.GetDirectoryName(p.Path);
+   if(new DriveInfo(Path.GetPathRoot(dir)).DriveType!=DriveType.Fixed)return false;
+   foreach(var file in Directory.EnumerateFiles(dir).Where(Accepts).Take(2000)){
+    if(!cmp.Equals(Path.GetExtension(file),Path.GetExtension(p.Path))||LocalId(file)!=p.Id)continue;
+    if(s.Pins.Any(q=>q!=p&&cmp.Equals(q.Path,file)))return false;
+    p.Path=file;return true;
+   }
+  }catch(IOException){}catch(UnauthorizedAccessException){}
+  // Office may save a replacement file and keep the same name.
+  if(current.Length>0){p.Id=current;return true;}
+  return false;
+ }
+ public static string Resolve(string path){
+  var s=Read();var p=s.Pins.FirstOrDefault(x=>cmp.Equals(path,x.Path));
+  if(p==null)return null;
+  if(RefreshPath(s,p)){Save(s);Shelf.RefreshCategories();}
+  return File.Exists(p.Path)?p.Path:null;
+ }
+ public static void Relink(string path,string next){
+  var s=Read();var p=s.Pins.FirstOrDefault(x=>cmp.Equals(path,x.Path));
+  if(p==null||!Accepts(next)||!File.Exists(next))throw new IOException("请选择存在的文档。");
+  if(s.Pins.Any(x=>x!=p&&cmp.Equals(x.Path,next)))throw new IOException("该文档已在分类区。");
+  p.Path=next;p.Id=LocalId(next);Save(s);
+ }
+ public static void Locate(string path){
+  using(var dialog=new OpenFileDialog{Title="重新定位文档 · "+Path.GetFileName(path),Filter="支持的文档|"+Filters,CheckFileExists=true,DereferenceLinks=false,RestoreDirectory=true}){
+   if(dialog.ShowDialog()!=DialogResult.OK)return;
+   Relink(path,dialog.FileName);Shelf.RefreshCategories();
+   Feedback.ShowNote("已重新关联，双击文档打开","",null,2700);
+  }
+ }
+ public static void Apply(List<Section> groups){
+  var s=Read();
+  bool updated=false;
+  foreach(var pin in s.Pins)updated|=RefreshPath(s,pin);
+  if(updated)try{Save(s);}catch(IOException){}catch(UnauthorizedAccessException){}
+  var apps=groups.SelectMany(g=>g.Items).Where(e=>!e.Folder&&s.Apps.ContainsKey(e.Full)).ToArray();
+  foreach(var group in groups)group.Items.RemoveAll(e=>!e.Folder&&s.Apps.ContainsKey(e.Full));
+  foreach(var e in apps)groups[s.Apps[e.Full]].Items.Insert(0,e);
+  for(int i=0;i<groups.Count;i++){
+   var g=groups[i];g.Original=g.Name;
+   if(s.Names[i]!=null)g.Name=s.Names[i];
+   foreach(var e in g.Items)e.Section=g.Name;
+   var pins=s.Pins.Where(p=>p.Group==i).Select(p=>new Entry{
+    Full=p.Path,Name=Path.GetFileName(p.Path),Label=String.IsNullOrEmpty(p.Label)?Path.GetFileNameWithoutExtension(p.Path):p.Label,
+    Section=g.Name,Document=true}).ToList();
+   g.Items.InsertRange(0,pins);
+  }
+  Shelf.Others.RemoveAll(o=>s.Pins.Any(p=>cmp.Equals(p.Path,o.Full)));
+ }
+ static string Validate(string value,int max){
+  string name=(value??"").Trim();
+  if(name.Length==0||name.Length>max||name.Any(Char.IsControl))throw new ArgumentException("请输入 1 到 "+max+" 个字符，不要包含换行或制表符。");
+  return name;
+ }
+ public static void NameGroup(int index,string value){
+  var s=Read();
+  var name=Validate(value??Shelf.Groups[index].Original,24);
+  if(Shelf.Groups.Where((g,i)=>i!=index).Any(g=>cmp.Equals(g.Name,name)))throw new ArgumentException("已有同名分类，请换一个名称。");
+  s.Names[index]=name==Shelf.Groups[index].Original?null:name;
+  Save(s);
+ }
+ public static void NameDocument(string path,string value){
+  var s=Read();var pin=s.Pins.FirstOrDefault(p=>cmp.Equals(path,p.Path));
+  if(pin==null)throw new IOException("此文档已移出，请刷新分类区。");
+  pin.Label=value==null?"":Validate(value,60);Save(s);
+ }
+ public static string[] Add(int index,IEnumerable<string> paths){
+  if(index<0||index>=6)throw new ArgumentOutOfRangeException("index");
+  var items=paths.Where(Accepts).Select(p=>Path.GetFullPath(p)).Where(File.Exists).Distinct(cmp).ToArray();
+  if(items.Length==0)throw new ArgumentException("请选择存在的 Word、Excel、PPT、PDF 或其他支持的文档。");
+  var s=Read();var batch=new List<Pin>();
+  foreach(var path in items){
+   var p=s.Pins.FirstOrDefault(v=>cmp.Equals(v.Path,path));
+   if(p!=null)s.Pins.Remove(p);else p=new Pin{Path=path,Label=""};
+   p.Group=index;p.Id=LocalId(path);batch.Add(p);
+  }
+  s.Pins.InsertRange(0,batch);Save(s);
+  var removed=Cleanup.Removed.Where(path=>items.Contains(path,cmp)&&Cleanup.Hidden(new Entry{Full=path})).ToArray();
+  if(removed.Length>0)Cleanup.Restore(removed);
+  return items;
+ }
+}
+
+sealed class LabelEditor:Form {
+ public static void Edit(string title,string hint,string text,int limit,Action<string> apply){
+  using(var dialog=new LabelEditor()){
+   dialog.Text=title;dialog.Font=Shelf.small;dialog.FormBorderStyle=FormBorderStyle.FixedDialog;
+   dialog.AutoScaleMode=AutoScaleMode.Dpi;dialog.AutoScaleDimensions=new SizeF(96,96);
+   dialog.ClientSize=new Size(426,184);dialog.StartPosition=FormStartPosition.CenterScreen;
+   dialog.MinimizeBox=dialog.MaximizeBox=dialog.ShowInTaskbar=false;
+   dialog.BackColor=Color.FromArgb(25,37,48);dialog.ForeColor=Color.White;
+   var prompt=new Label{Text=hint,UseMnemonic=false,ForeColor=Color.FromArgb(209,227,239)};
+   prompt.SetBounds(18,17,396,24);
+   var input=new TextBox{Text=text,AccessibleName=title,MaxLength=limit,Font=new Font("Microsoft YaHei UI",11f)};
+   input.SetBounds(20,48,386,32);
+   var error=new Label{ForeColor=Color.LightSalmon,UseMnemonic=false};
+   error.SetBounds(18,88,388,40);
+   var cancel=new Button{Text="取消",DialogResult=DialogResult.Cancel,FlatStyle=FlatStyle.Flat,BackColor=Color.FromArgb(53,69,82)};
+   var ok=new Button{Text="保存",FlatStyle=FlatStyle.Flat,BackColor=Color.FromArgb(255,212,124),ForeColor=dialog.BackColor};
+   cancel.SetBounds(210,131,92,34);ok.SetBounds(314,131,92,34);cancel.FlatAppearance.BorderSize=ok.FlatAppearance.BorderSize=0;
+   dialog.Controls.AddRange(new Control[]{input,prompt,error,ok,cancel});dialog.AcceptButton=ok;dialog.CancelButton=cancel;
+   dialog.Shown+=delegate{dialog.Activate();input.Focus();input.SelectAll();};
+   input.TextChanged+=delegate{error.Text="";};
+   ok.Click+=delegate{
+    try{apply(input.Text);dialog.DialogResult=DialogResult.OK;}
+    catch(Exception e){error.Text=e.Message;input.Focus();}
+   };
+   if(dialog.ShowDialog()==DialogResult.OK)Shelf.RefreshCategories();
+  }
+ }
+}
+
 static class Shelf {
  public static readonly string Home=AppDomain.CurrentDomain.BaseDirectory;
  public static readonly string Desk=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -52,7 +375,7 @@ static class Shelf {
   var desktop=new DirectoryInfo(Desk).GetFileSystemInfos().Where(Visible).ToList();
   var links=desktop.OfType<FileInfo>().Concat(new DirectoryInfo(Shared).GetFiles().Where(Visible)).Where(Link).ToList();
   var dirs=desktop.OfType<DirectoryInfo>().OrderByDescending(f=>f.LastWriteTimeUtc).ThenBy(f=>f.Name).ToList();
-  var sig=File.GetLastWriteTimeUtc(config).Ticks+"|"+string.Join("|",desktop.Concat(links).Select(i=>i.FullName+i.LastWriteTimeUtc.Ticks));
+  var sig=File.GetLastWriteTimeUtc(DocumentPins.Storage).Ticks+"|"+File.GetLastWriteTimeUtc(config).Ticks+"|"+string.Join("|",desktop.Concat(links).Select(i=>i.FullName+i.LastWriteTimeUtc.Ticks));
   if(!force && stamp==sig)return false;
   Cleanup.Read();
   var groups=new List<Section>{new Section("桌面文件夹",palette[0])};
@@ -73,6 +396,7 @@ static class Shelf {
   if(groups.Count!=6)throw new InvalidDataException("请保留五个软件分类。");
   foreach(var l in links)AddLink(groups.Last(),l,Path.GetFileNameWithoutExtension(l.Name));
   Others=desktop.OfType<FileInfo>().Where(f=>!Link(f)).Select(f=>new Entry{Full=f.FullName,Name=f.Name,Label=f.Name,Section="桌面文件"}).ToList();
+  DocumentPins.Apply(groups);
   foreach(var group in groups)group.Items.RemoveAll(e=>Cleanup.Hidden(e)||(!e.Folder && e.Name=="桌面模式切换"));
   Groups=groups;stamp=sig;
   return true;
@@ -113,7 +437,8 @@ static class Shelf {
   if(icons.TryGetValue(key,out b))return b;
   Info si=new Info();
   try{
-   if(e.Name.StartsWith("LAVdata")||e.Broken||!e.Full.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase))
+   if(e.Document)SHGetFileInfo("document"+Path.GetExtension(key),128,ref si,(uint)Marshal.SizeOf(si),0x110);
+   else if(e.Name.StartsWith("LAVdata")||e.Broken||!e.Full.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase))
     SHGetFileInfo("software.exe",128,ref si,(uint)Marshal.SizeOf(si),0x110);
    else SHGetFileInfo(key,0,ref si,(uint)Marshal.SizeOf(si),0x100);
    if(si.icon!=IntPtr.Zero){using(Icon ic=Icon.FromHandle(si.icon))b=ic.ToBitmap();}
@@ -134,11 +459,11 @@ static class Shelf {
  public static PanelWindow Browser;
  static Rectangle browserRect;
  static float zoom=1;
- public static void OpenFolder(string path){
+ public static void OpenFolder(string path,string focus=null){
   if(Browser==null||!Browser.Alive){
    Browser=new PanelWindow(6,PanelWindow.FindDesktop(),browserRect,zoom);
   }
-  Browser.Navigate(path);
+  Browser.Navigate(path,false,focus);
  }
  public static void CloseBrowser(){
   if(Browser!=null){Browser.ClosePanel();Browser=null;}
@@ -258,6 +583,123 @@ static class Shelf {
  }
 }
 
+// Empty OOXML packages with a document part or a workbook and one worksheet.
+static class BlankOffice {
+ const string office="http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+ static void Part(ZipArchive zip,string path,string xml){
+  using(var writer=new StreamWriter(zip.CreateEntry(path).Open(),new UTF8Encoding(false)))
+   writer.Write("<?xml version='1.0' encoding='UTF-8' standalone='yes'?>"+xml);
+ }
+ static string Relation(string type,string dest){
+  return "<Relationships xmlns='http://schemas.openxmlformats.org/package/2006/relationships'><Relationship Id='rId1' Type='"+office+"/"+type+"' Target='"+dest+"'/></Relationships>";
+ }
+ public static byte[] Make(bool word){
+  string main=word?"word/document.xml":"xl/workbook.xml";
+  const string mime="application/vnd.openxmlformats-officedocument.";
+  const string sheet="http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  using(var data=new MemoryStream()){
+   using(var zip=new ZipArchive(data,ZipArchiveMode.Create,true)){
+    Part(zip,"[Content_Types].xml","<Types xmlns='http://schemas.openxmlformats.org/package/2006/content-types'>"+
+     "<Default Extension='rels' ContentType='application/vnd.openxmlformats-package.relationships+xml'/>"+
+     "<Default Extension='xml' ContentType='application/xml'/>"+
+     "<Override PartName='/"+main+"' ContentType='"+mime+(word?"wordprocessingml.document":"spreadsheetml.sheet")+".main+xml'/>"+
+     (word?"":"<Override PartName='/xl/worksheets/sheet1.xml' ContentType='"+mime+"spreadsheetml.worksheet+xml'/>")+"</Types>");
+    Part(zip,"_rels/.rels",Relation("officeDocument",main));
+    if(word)Part(zip,main,"<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body><w:p/><w:sectPr/></w:body></w:document>");
+    else{
+     Part(zip,main,"<workbook xmlns='"+sheet+"' xmlns:r='"+office+"'><sheets><sheet name='Sheet1' sheetId='1' r:id='rId1'/></sheets></workbook>");
+     Part(zip,"xl/_rels/workbook.xml.rels",Relation("worksheet","worksheets/sheet1.xml"));
+     Part(zip,"xl/worksheets/sheet1.xml","<worksheet xmlns='"+sheet+"'><sheetData/></worksheet>");
+    }
+   }
+   return data.ToArray();
+  }
+ }
+}
+
+sealed class NewFolderDialog:Form {
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+ static extern bool CreateDirectoryW(string path,IntPtr security);
+ readonly TextBox nameBox=new TextBox();
+ readonly Label message=new Label();
+ readonly string parent;
+ public string CreatedPath{get;private set;}
+ public static string Suggest(string dir){return SuggestName(dir,"新建文件夹","");}
+ static string SuggestName(string dir,string basic,string ext){
+  for(int i=1;i<=100;i++){
+   var name=i==1?basic:basic+" ("+i+")";
+   var path=Path.Combine(dir,name+ext);
+   if(!File.Exists(path)&&!Directory.Exists(path))return name;
+  }
+  return basic+" "+DateTime.Now.ToString("yyyyMMdd-HHmmss");
+ }
+ public static string CreateOne(string dir,string name){return CreateItem(dir,name,"");}
+ public static string CreateItem(string dir,string name,string ext){
+  if(ext!=""){
+   if(ext!=".docx"&&ext!=".xlsx")throw new ArgumentException("不支持此格式。");
+   if(name.EndsWith(ext,StringComparison.OrdinalIgnoreCase))name=name.Substring(0,name.Length-ext.Length);
+  }
+  if(String.IsNullOrWhiteSpace(name)||name=="."||name=="..")throw new ArgumentException("请输入有效名称。");
+  if(name.IndexOfAny(Path.GetInvalidFileNameChars())>=0)throw new ArgumentException("名称不能包含路径或以下字符  \\ / : * ? \" < > |");
+  if(name.EndsWith(" ",StringComparison.Ordinal)||name.EndsWith(".",StringComparison.Ordinal))throw new ArgumentException("名称末尾不能有空格或英文句点。");
+  string stem=name.Split('.')[0].TrimEnd().ToUpperInvariant();
+  if(new[]{"CON","PRN","AUX","NUL","CONIN$","CONOUT$"}.Contains(stem)||
+     (stem.Length==4&&(stem.StartsWith("COM")||stem.StartsWith("LPT"))&&"123456789¹²³".Contains(stem[3])))
+   throw new ArgumentException("这是 Windows 保留名称，请换一个。");
+  if(String.IsNullOrEmpty(dir)||!Path.IsPathRooted(dir))throw new IOException("请重新打开目标目录。");
+  var path=Path.Combine(dir,name+ext);
+  if(name.Length+ext.Length>255 || path.Length>=248)throw new PathTooLongException("路径太长，请缩短名称或选择更浅的目录。");
+  if(ext!=""){
+   var bytes=BlankOffice.Make(ext==".docx");
+   if(File.Exists(path)||Directory.Exists(path))throw new IOException("已有同名文件或文件夹，请换一个名称。");
+   using(var f=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))f.Write(bytes,0,bytes.Length);
+   return path;
+  }
+  // A single native create avoids merging with an existing entry or recreating a missing parent.
+  if(!CreateDirectoryW(path,IntPtr.Zero)){
+   int code=Marshal.GetLastWin32Error();
+   if(code==183||code==80)throw new IOException("已有同名文件或文件夹，请换一个名称。");
+   if(code==3||code==2)throw new DirectoryNotFoundException("目标位置已不存在。请取消后重新选择。");
+   if(code==5)throw new UnauthorizedAccessException("无法在此位置新建，请检查写入权限。");
+   throw new IOException(new System.ComponentModel.Win32Exception(code).Message);
+  }
+  return path;
+ }
+ public NewFolderDialog(string dir):this(dir,""){}
+ public NewFolderDialog(string dir,string ext){
+  var kind=ext==""?"文件夹":ext==".docx"?"Word 文档":"Excel 工作簿";
+  parent=dir;
+  Font=Shelf.small;Text="新建"+kind+ (ext==""?"":" ("+ext+")");FormBorderStyle=FormBorderStyle.FixedDialog;
+  AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
+  ClientSize=new Size(458,209);StartPosition=FormStartPosition.CenterScreen;
+  MinimizeBox=MaximizeBox=false;ShowInTaskbar=false;
+  BackColor=Color.FromArgb(25,37,48);ForeColor=Color.White;
+  var title=new Label{Text="保存位置",ForeColor=Color.FromArgb(255,212,124),AutoSize=true};
+  title.Location=new Point(20,15);
+  var path=new TextBox{Text=dir,ReadOnly=true,TabStop=false,BorderStyle=BorderStyle.None,
+    BackColor=BackColor,ForeColor=Color.FromArgb(208,223,233),AccessibleName="保存位置"};
+  path.SetBounds(21,39,416,23);
+  nameBox.Font=new Font("Microsoft YaHei UI",11f);nameBox.AccessibleName=kind+"名称";
+  nameBox.SetBounds(20,70,418,32);nameBox.TabIndex=0;
+  nameBox.Text=SuggestName(dir,"新建"+kind,ext);
+  message.SetBounds(18,107,420,41);message.ForeColor=Color.FromArgb(255,166,146);message.UseMnemonic=false;
+  var cancel=new Button{Text="取消",DialogResult=DialogResult.Cancel,FlatStyle=FlatStyle.Flat,TabIndex=2};
+  var ok=new Button{Text="创建",FlatStyle=FlatStyle.Flat,BackColor=Color.FromArgb(255,212,124),ForeColor=BackColor,TabIndex=1};
+  cancel.FlatAppearance.BorderSize=ok.FlatAppearance.BorderSize=0;
+  cancel.BackColor=Color.FromArgb(52,67,80);
+  cancel.SetBounds(242,154,92,34);ok.SetBounds(346,154,92,34);
+  AcceptButton=ok;CancelButton=cancel;
+  Controls.AddRange(new Control[]{title,path,nameBox,message,cancel,ok});
+  nameBox.TextChanged+=delegate{message.Text="";};
+  ok.Click+=delegate{
+   try{CreatedPath=CreateItem(parent,nameBox.Text,ext);DialogResult=DialogResult.OK;}
+   catch(Exception e){message.Text=e.Message;nameBox.Focus();nameBox.SelectAll();}
+  };
+  Shown+=delegate{path.SelectionStart=dir.Length;path.ScrollToCaret();Activate();nameBox.Focus();nameBox.SelectAll();};
+ }
+}
+
+
 class SearchForm:Form{
  TextBox query=new TextBox();ListBox list=new ListBox();CheckBox dirs=new CheckBox();Label count=new Label();
  public SearchForm(){
@@ -301,7 +743,139 @@ class SearchForm:Form{
 }
 
 
+ // Drag and drop uses the shell's link effect. No source file is moved or copied.
+ [ComVisible(true),Guid("00000122-0000-0000-C000-000000000046"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+ public interface IDocumentDrop {
+  [PreserveSig]int DragEnter([MarshalAs(UnmanagedType.Interface)]System.Runtime.InteropServices.ComTypes.IDataObject data,int keys,long point,ref int effect);
+  [PreserveSig]int DragOver(int keys,long point,ref int effect);
+  [PreserveSig]int DragLeave();
+  [PreserveSig]int Drop([MarshalAs(UnmanagedType.Interface)]System.Runtime.InteropServices.ComTypes.IDataObject data,int keys,long point,ref int effect);
+ }
+
 class PanelWindow:NativeWindow{
+ [ComVisible(true),ClassInterface(ClassInterfaceType.None)]
+ public sealed class DocumentDrop:IDocumentDrop {
+  readonly PanelWindow target;
+  public DocumentDrop(PanelWindow panel){target=panel;}
+  bool Allowed(System.Runtime.InteropServices.ComTypes.IDataObject data){
+   if(dragItem!=null)return dragSource!=target&&new DataObject(data).GetDataPresent(dragKey,false);
+   return Files(data).Any(DocumentPins.Accepts);
+  }
+  static string[] Files(System.Runtime.InteropServices.ComTypes.IDataObject data){
+   if(data==null)return new string[0];
+   var files=new DataObject(data).GetData(DataFormats.FileDrop,false) as string[];
+   return files??new string[0];
+  }
+  void Highlight(bool active){target.dropHover=active;if(target.Alive)target.Draw();}
+  public int DragEnter(System.Runtime.InteropServices.ComTypes.IDataObject data,int keys,long point,ref int effect){
+   try{effect=(effect&4)!=0&&Allowed(data)?4:0;Highlight(effect==4);}
+   catch{target.dropHover=false;effect=0;}return 0;
+  }
+  public int DragOver(int keys,long point,ref int effect){effect=target.dropHover?effect&4:0;return 0;}
+  public int DragLeave(){try{Highlight(false);}catch{}return 0;}
+  public int Drop(System.Runtime.InteropServices.ComTypes.IDataObject data,int keys,long point,ref int effect){
+   bool add=target.dropHover&&(effect&4)!=0;effect=0;
+   try{
+    Highlight(false);
+    if(add&&Allowed(data)){if(dragItem!=null)target.Receive(dragItem,dragSource.IsBrowser);else target.AddDocuments(Files(data));effect=4;}
+   }catch(Exception ex){Feedback.ShowNote(ex.Message,"",null,3800);}
+   return 0;
+  }
+ }
+ [DllImport("ole32.dll")]static extern int RegisterDragDrop(IntPtr hwnd,[MarshalAs(UnmanagedType.Interface)]IDocumentDrop target);
+ [DllImport("ole32.dll")]static extern int RevokeDragDrop(IntPtr hwnd);
+ static readonly string dragKey="DesktopShelf.Internal."+Guid.NewGuid().ToString("N");
+ static Entry dragItem;
+ static PanelWindow dragSource;
+ Point press;
+ void StartDrag(Point pos){
+  var entry=At(down);
+  if(entry==null||entry.Folder||(IsBrowser&&!DocumentPins.Accepts(entry.Full))||dragItem!=null||Control.ModifierKeys!=Keys.None)return;
+  var size=SystemInformation.DragSize;
+  if(Math.Abs(pos.X-press.X)<size.Width&&Math.Abs(pos.Y-press.Y)<size.Height)return;
+  down=-1;lastFile="";dragSource=this;dragItem=entry;
+  try{
+   var data=new DataObject();data.SetData(dragKey,false,new byte[]{1});
+   string key="";
+   if(entry.Document||IsBrowser){
+    try{key=OriginalDocument.Check(entry.Full);}catch(IOException){}catch(UnauthorizedAccessException){}
+   }
+   var effects=DragDropEffects.Link;
+   if(key.Length!=0){
+    // Deliberately no FileDrop. Only the source can touch this document.
+    data.SetData(OriginalDocument.DragFormat,false,new byte[]{1});
+    effects|=DragDropEffects.Move;
+   }
+   DragDropEffects result;
+   using(var source=new Control())result=source.DoDragDrop(data,effects);
+   if(result==DragDropEffects.Move&&key.Length!=0)OriginalDocument.Ask(entry.Full,key);
+  }finally{dragItem=null;dragSource=null;}
+ }
+ DocumentDrop drop;
+ bool dropHover;
+ void AllowDocuments(){
+  if(IsBrowser||Application.OleRequired()!=ApartmentState.STA)return;
+  drop=new DocumentDrop(this);
+  if(RegisterDragDrop(Handle,drop)!=0)drop=null;
+ }
+ void Receive(Entry item,bool fromFolder){
+  if(item.Document||fromFolder){
+   var path=fromFolder?item.Full:DocumentPins.Resolve(item.Full);
+   if(path==null){DocumentPins.Locate(item.Full);return;}
+   AddDocuments(new[]{path});return;
+  }
+  DocumentPins.MoveApp(item.Full,index);
+  Shelf.RefreshCategories();
+  int pos=Group.Items.FindIndex(e=>e.Full==item.Full);
+  if(pos>=0){Page=pos/Per;selection.Add(item.Full);anchor=pos%Per;Draw();}
+  Feedback.ShowNote("已将 "+item.Label+" 移到「"+Group.Name+"」","",null,2500);
+ }
+ void AddDocuments(string[] paths){
+  var added=DocumentPins.Add(index,paths);
+  Shelf.RefreshCategories();Page=0;ClearSelection();
+  selection.Add(added[0]);anchor=0;
+  Draw();
+  var skipped=paths.Length-added.Length;
+  Feedback.ShowNote("已放入「"+Group.Name+"」 "+added.Length+" 份文档"+(skipped>0?"，跳过 "+skipped+" 项":""),"",null,2600);
+ }
+ void ChooseDocuments(){
+  using(var open=new OpenFileDialog()){
+   open.Title="添加文档到「"+Group.Name+"」";
+   open.Multiselect=true;open.CheckFileExists=true;open.DereferenceLinks=false;open.RestoreDirectory=true;
+   open.Filter="支持的文档|"+DocumentPins.Filters+"|Word 与 WPS 文字|*.doc;*.docx;*.docm;*.wps|Excel 与 WPS 表格|*.xls;*.xlsx;*.xlsm;*.xlsb;*.et;*.csv|演示文稿|*.ppt;*.pptx;*.dps|PDF|*.pdf";
+   if(open.ShowDialog()==DialogResult.OK)AddDocuments(open.FileNames);
+  }
+ }
+ void CategoryActions(ContextMenuStrip menu){
+  if(IsBrowser)return;
+  Add(menu,"添加文档…",ChooseDocuments);
+  Add(menu,"重命名分类…",delegate{
+   LabelEditor.Edit("重命名分类","只改这个框的标题，里面的项目和文件位置不变。",Group.Name,24,delegate(string name){DocumentPins.NameGroup(index,name);});
+  });
+  if(Group.Name!=Group.Original)Add(menu,"恢复分类原名",delegate{DocumentPins.NameGroup(index,null);Shelf.RefreshCategories();});
+  menu.Items.Add(new ToolStripSeparator());
+ }
+ void PinActions(ContextMenuStrip menu,Entry item){
+  if(item.Folder||(IsBrowser&&!DocumentPins.Accepts(item.Full)))return;
+  if(item.Document){
+   Add(menu,"重新定位文档…",delegate{DocumentPins.Locate(item.Full);});
+   Add(menu,"修改文档显示名…",delegate{
+    LabelEditor.Edit("修改文档显示名","只改分类区里的显示名，磁盘上的文件名不变。",item.Label,60,delegate(string name){DocumentPins.NameDocument(item.Full,name);});
+   });
+   if(item.Label!=Path.GetFileNameWithoutExtension(item.Full))
+    Add(menu,"恢复文档原名",delegate{DocumentPins.NameDocument(item.Full,null);Shelf.RefreshCategories();});
+  }
+  var list=new ToolStripMenuItem(!IsBrowser?"移动到其他分类":"放入分类区");
+  for(int i=0;i<Shelf.Groups.Count;i++){
+   if(index==i)continue;
+   int to=i;
+   list.DropDownItems.Add(Shelf.Groups[i].Name.Replace("&","&&"),null,delegate{
+    Shelf.Guard(delegate{Shelf.Panels[to].Receive(item,IsBrowser);});
+   });
+  }
+  menu.Items.Add(list);
+ }
+
  int index,hot=-1,down=-1;
  public int Page=0;
  float scale=1;
@@ -373,10 +947,10 @@ class PanelWindow:NativeWindow{
   poll.Start();
  }
  void Mark(object sender,FileSystemEventArgs args){Interlocked.Exchange(ref dirty,1);}
- public void Navigate(string path,bool reload=false){
+ public void Navigate(string path,bool reload=false,string focus=null){
   if(!IsBrowser)return;
   string target=Path.GetFullPath(path);
-  string origin=returnTo;returnTo=null;
+  string origin=focus??returnTo;returnTo=null;
   bool same=String.Equals(target,folderPath,StringComparison.OrdinalIgnoreCase);
   if(!reload){
    if(folderPath.Length>0&&!loading)positions[folderPath]=Page;
@@ -396,7 +970,7 @@ class PanelWindow:NativeWindow{
    loading=false;
    if(e.Error==null){
     var next=(List<Entry>)e.Result;
-    if(reload && notice.Length==0 && contents.Count==next.Count &&
+    if(reload && origin==null && notice.Length==0 && contents.Count==next.Count &&
      contents.Zip(next,(x,y)=>x.Full==y.Full&&x.Folder==y.Folder).All(equal=>equal))return;
     int saved;
     if(!reload&&origin!=null&&positions.TryGetValue(target,out saved))Page=saved;
@@ -435,9 +1009,7 @@ class PanelWindow:NativeWindow{
   return menu;
  }
  void Ancestors(){
-  var menu=PathMenu();
-  menu.Closed+=delegate{var timer=new Timer{Interval=300};timer.Tick+=delegate{timer.Dispose();menu.Dispose();};timer.Start();};
-  menu.Show(Cursor.Position);
+  ShowMenu(PathMenu());
  }
  string ShortPath(Graphics g){
   string text=folderPath;
@@ -465,7 +1037,8 @@ class PanelWindow:NativeWindow{
     Box(g,new RectangleF(16,15,76,32),Color.FromArgb(26,Color.White),10);
     TextAt(g,"‹  返回",smallBold,accent,new Rectangle(16,13,76,34),false);
     var here=folderPath==baseFolder?"桌面":Path.GetFileName(folderPath);
-    TextAt(g,here,Shelf.title,Color.White,new Rectangle(103,12,237,36),true);
+    TextAt(g,here,Shelf.title,Color.White,new Rectangle(103,12,164,36),true);
+    NewButton(g,275,14,70,accent);
     TextAt(g,"资源管理器打开",Shelf.small,sub,new Rectangle(347,12,133,36),false);
     TextAt(g,"✕",Shelf.title,sub,new Rectangle(484,10,42,40),false);
     TextAt(g,ShortPath(g),Shelf.small,hot==32?accent:sub,new Rectangle(20,51,337,31),true);
@@ -505,6 +1078,7 @@ class PanelWindow:NativeWindow{
   }
  }
  int BrowserHit(int x,int y){
+  if(y>=10&&y<48&&x>=272&&x<347)return 37;
   if(y<53)return x<98?30:x>480?31:x>342?36:-1;
   if(y<89)return x<358?32:x<414?33:x<470?34:35;
   if(y>=695)return (x>=320 && x<390)?22:x>=470?23:-1;
@@ -525,7 +1099,7 @@ class PanelWindow:NativeWindow{
  public PanelWindow(int id,IntPtr host,Rectangle r,float factor):this(id){
   scale=factor;width=r.Width;height=r.Height;Point p=r.Location;
   var cp=new CreateParams{Parent=IntPtr.Zero,Caption="DesktopShelf "+id,Style=unchecked((int)0x80000000),ExStyle=0x08080080,X=p.X,Y=p.Y,Width=width,Height=height};
-  CreateHandle(cp);Draw();SetWindowPos(Handle,new IntPtr(1),p.X,p.Y,width,height,0x50);EnsureDesktop(host);
+  CreateHandle(cp);AllowDocuments();Draw();SetWindowPos(Handle,new IntPtr(1),p.X,p.Y,width,height,0x50);EnsureDesktop(host);
  }
  [DllImport("user32.dll")]static extern bool IsIconic(IntPtr h);
  [DllImport("user32.dll")]static extern bool ShowWindow(IntPtr h,int cmd);
@@ -546,7 +1120,7 @@ class PanelWindow:NativeWindow{
   var above=GetWindow(desktop,3);
   if(above!=Handle)SetWindowPos(Handle,above,0,0,0,0,0x13);
  }
- public void ClosePanel(){generation++;StopWatching();if(Alive)DestroyHandle();}
+ public void ClosePanel(){generation++;StopWatching();if(Alive){if(drop!=null){RevokeDragDrop(Handle);drop=null;}DestroyHandle();}}
  public void Draw(){
   if(!Alive)return;
   using(var b=Render()){
@@ -572,6 +1146,14 @@ class PanelWindow:NativeWindow{
   if(index==0)return new Rectangle(13+182*(i%2),60+54*(i/2),178,49);
   return new Rectangle(9+74*(i%5),55+86*(i/5),74,82);
  }
+ void NewButton(Graphics g,int left,int top,int w,Color accent,string label="新建"){
+  Box(g,new RectangleF(left,top,w,29),Color.FromArgb(hot==37||hot==38?94:41,accent),8);
+  using(var pen=new Pen(accent,1.6f)){
+   float x=left+(w-29)/2f;
+   g.DrawLine(pen,x-4,top+14,x+4,top+14);g.DrawLine(pen,x,top+10,x,top+18);
+  }
+  TextAt(g,label,Shelf.small,accent,new Rectangle(left+14,top-1,w-14,30),false);
+ }
  public Bitmap Render(){
   Page=Math.Max(0,Math.Min(Pages-1,Page));
   if(IsBrowser)return RenderFolder();
@@ -586,27 +1168,39 @@ class PanelWindow:NativeWindow{
    }
    var accent=Group.Accent;
    Box(g,new RectangleF(20,20,4,17),accent,2);
-   TextAt(g,Group.Name,Shelf.title,hot==20?accent:Color.White,new Rectangle(32,8,114,39),true);
-   int nx=index==0?124:140;
+   TextAt(g,Group.Name,Shelf.title,hot==20?accent:Color.White,new Rectangle(index==0?29:32,8,index==0?94:114,39),true);
+   int nx=index==0?111:134;
    Box(g,new RectangleF(nx,17,32,22),Color.FromArgb(28,accent),9);
    TextAt(g,Group.Items.Count.ToString(),Shelf.small,accent,new Rectangle(nx,16,32,22),false);
    using(var pen=new Pen(Color.FromArgb(36,255,255,255)))g.DrawLine(pen,18,52,369,52);
    var soft=Color.FromArgb(212,226,234);
    if(index==0){
-    Box(g,new RectangleF(162,13,59,29),Color.FromArgb(hot==25?75:36,accent),8);
-    TextAt(g,"原桌面",Shelf.small,accent,new Rectangle(162,12,59,30),false);
+    Box(g,new RectangleF(147,13,57,29),Color.FromArgb(hot==25?75:36,accent),8);
+    TextAt(g,"原桌面",Shelf.small,accent,new Rectangle(147,12,57,30),false);
+    NewButton(g,208,13,55,accent);
    }
-   if(hot>=21&&hot<=23)Box(g,new RectangleF(hot==21?223:hot==22?264:343,11,32,32),Color.FromArgb(38,Color.White),10);
+   else NewButton(g,173,13,58,accent,"添加");
+   int search=index==0?277:251,prev=index==0?301:280,next=index==0?367:358;
+   if(hot>=21&&hot<=23)Box(g,new RectangleF((hot==21?search:hot==22?prev:next)-12,12,24,30),Color.FromArgb(38,Color.White),9);
    using(var p=new Pen(hot==21?accent:soft,1.7f)){
-    g.DrawEllipse(p,232,20,11,11);g.DrawLine(p,242,30,247,35);
+    g.DrawEllipse(p,search-7,20,11,11);g.DrawLine(p,search+3,30,search+8,35);
    }
-   using(var pen=new Pen(hot==22?accent:soft,1.7f))g.DrawLines(pen,new Point[]{new Point(283,22),new Point(278,27),new Point(283,32)});
-   using(var pen=new Pen(hot==23?accent:soft,1.7f))g.DrawLines(pen,new Point[]{new Point(356,22),new Point(361,27),new Point(356,32)});
-   TextAt(g,(Page+1)+" / "+Pages,Shelf.small,soft,new Rectangle(294,9,52,36),false);
+   using(var pen=new Pen(hot==22?accent:soft,1.7f))g.DrawLines(pen,new Point[]{new Point(prev+3,22),new Point(prev-2,27),new Point(prev+3,32)});
+   using(var pen=new Pen(hot==23?accent:soft,1.7f))g.DrawLines(pen,new Point[]{new Point(next-2,22),new Point(next+3,27),new Point(next-2,32)});
+   TextAt(g,(Page+1)+(index==0?"/":" / ")+Pages,Shelf.small,soft,new Rectangle(prev+7,9,next-prev-14,36),false);
+   if(Group.Items.Count==0 && index!=0){
+    Box(g,new RectangleF(29,75,330,125),Color.FromArgb(hot==38?28:12,accent),14);
+    TextAt(g,"＋  添加文档",Shelf.title,accent,new Rectangle(29,94,330,37),false);
+    TextAt(g,"支持 Word、Excel、PDF 等，可多选",Shelf.small,soft,new Rectangle(29,133,330,29),false);
+    TextAt(g,"右键可修改分类名称",Shelf.small,Color.FromArgb(183,soft),new Rectangle(29,159,330,24),false);
+   }
    for(int i=0;i<Per && Page*Per+i<Group.Items.Count;i++){
     var e=Group.Items[Page*Per+i];var r=Cell(i);bool hover=hot==i;
     if(selection.Contains(e.Full))Box(g,r,Color.FromArgb(78,111,182,237),12);else if(hover)Box(g,r,Color.FromArgb(40,Color.White),12);
-    if(index==0){
+    if(index==0&&!e.Folder){
+     g.DrawImage(Shelf.GetIcon(e),new Rectangle(r.X+7,r.Y+8,32,32));
+     TextAt(g,e.Label,Shelf.small,Color.White,new Rectangle(r.X+45,r.Y,131,r.Height),true);
+    }else if(index==0){
      int x=r.X+8,y=r.Y+12;
      Box(g,new RectangleF(x,y,16,9),Color.FromArgb(239,174,66),2);
      Box(g,new RectangleF(x,y+4,30,19),Color.FromArgb(248,187,78),3);
@@ -619,14 +1213,20 @@ class PanelWindow:NativeWindow{
      TextAt(g,e.Label,Shelf.label,e.Broken?Color.Salmon:Color.White,new Rectangle(r.X,r.Y+49,r.Width,25),false);
     }
    }
+   if(dropHover){
+    Box(g,new RectangleF(10,57,367,168),Color.FromArgb(247,34,53,68),15);
+    TextAt(g,"松开放入「"+Group.Name+"」",Shelf.title,accent,new Rectangle(18,97,350,44),false);
+    TextAt(g,dragItem==null?"仅添加入口，文档留在原处":"仅调整分类，原件留在原处",Shelf.small,soft,new Rectangle(18,141,350,34),false);
+   }
   }
   return b;
  }
  int Hit(Point p){
   int x=(int)(p.X/scale),y=(int)(p.Y/scale);
   if(IsBrowser)return BrowserHit(x,y);
-  if(index==0 && y<52 && x>=160&&x<222)return 25;
-  if(y<52)return x<220?20:x<260?21:x<300?22:x<339?24:23;
+  if(index==0 && y<52)return x<145?20:x<206?25:x<265?37:x<290?21:x<314?22:x<354?24:23;
+  if(y<52)return x<170?20:x<235?38:x<267?21:x<300?22:x<339?24:23;
+  if(index!=0&&Group.Items.Count==0&&new Rectangle(29,75,330,125).Contains(x,y))return 38;
   for(int i=0;i<Per&&Page*Per+i<Group.Items.Count;i++)if(Cell(i).Contains(x,y))return i;
   return -1;
  }
@@ -638,7 +1238,62 @@ class PanelWindow:NativeWindow{
  }
  void Flip(int n){ClearSelection();Page=(Page+n+Pages)%Pages;Draw();}
 
+ void NewDocument(string parent,string ext){
+  if(String.IsNullOrEmpty(parent))return;
+  using(var dialog=new NewFolderDialog(parent,ext)){
+   if(dialog.ShowDialog()==DialogResult.OK)ShowDocument(parent,dialog.CreatedPath);
+  }
+ }
+ void ShowDocument(string parent,string path){
+  if(IsBrowser){ClearSelection();Navigate(parent,true,path);}
+  else{
+   try{AddDocuments(new[]{path});}
+   catch(Exception e){Shelf.OpenExplorer(path,true);MessageBox.Show("文件已创建，添加入口失败。"+e.Message);return;}
+   if(Shelf.Browser!=null&&Shelf.Browser.Alive&&Shelf.Browser.folderPath==parent)Shelf.Browser.RefreshFolder();
+  }
+  Feedback.ShowNote("已创建 "+Path.GetFileName(path),"打开",delegate{Shelf.Launch(path);},4500);
+ }
+ void OfficeActions(ContextMenuStrip menu){
+  string parent=IsBrowser?folderPath:Shelf.Desk;
+  string where=IsBrowser?"在当前目录新建":"在桌面新建";
+  Add(menu,where+" Word 文档…",delegate{NewDocument(parent,".docx");});
+  Add(menu,where+" Excel 工作簿…",delegate{NewDocument(parent,".xlsx");});
+ }
+ ContextMenuStrip NewMenu(){
+  var menu=new ContextMenuStrip{Font=Shelf.small,ShowImageMargin=false};
+  Add(menu,"新建文件夹…",delegate{NewFolder(IsBrowser?folderPath:Shelf.Desk);});
+  OfficeActions(menu);
+  return menu;
+ }
+ void NewFolder(string parent){
+  if(String.IsNullOrEmpty(parent))return;
+  string created;
+  using(var dialog=new NewFolderDialog(parent)){
+   if(dialog.ShowDialog()!=DialogResult.OK)return;
+   created=dialog.CreatedPath;
+  }
+  ShowCreated(parent,created);
+ }
+ void ShowCreated(string parent,string created){
+  bool root=String.Equals(parent,baseFolder,StringComparison.OrdinalIgnoreCase);
+  if(root){
+   Shelf.RefreshCategories();
+   var panel=Shelf.Panels[0];
+   int pos=Shelf.Groups[0].Items.FindIndex(e=>String.Equals(e.Full,created,StringComparison.OrdinalIgnoreCase));
+   if(panel!=null && pos>=0){
+    panel.ClearSelection();panel.Page=pos/panel.Per;panel.selection.Add(created);panel.Draw();
+   }
+   if(pos<0)Shelf.OpenFolder(parent,created);
+  }
+  var browser=Shelf.Browser;
+  if(browser!=null && browser.Alive && String.Equals(browser.folderPath,parent,StringComparison.OrdinalIgnoreCase)){
+   browser.ClearSelection();browser.Navigate(parent,true,created);
+  }else if(!root)Shelf.OpenFolder(parent,created);
+  Feedback.ShowNote("已创建  "+Path.GetFileName(created),"打开",delegate{Shelf.OpenFolder(created);},3600);
+ }
  void Click(int n){
+  if(n==38&&!IsBrowser){ChooseDocuments();return;}
+  if(n==37&&(IsBrowser||index==0)){ShowMenu(NewMenu());return;}
   if(n==25){Shelf.Stop();return;}
   if(n==30){Up();return;}
   if(n==31){Shelf.CloseBrowser();return;}
@@ -681,15 +1336,25 @@ class PanelWindow:NativeWindow{
     var header=menu.Items.Add(item.Name.Replace("&","&&"));header.Enabled=false;
     if(item.Folder){
      Add(menu,"展开文件夹",delegate{Shelf.OpenFolder(item.Full);});
+     Add(menu,"在此文件夹内新建子文件夹…",delegate{NewFolder(item.Full);});
      Add(menu,"用资源管理器打开",delegate{Shelf.OpenExplorer(item.Full,false);});
     }else Add(menu,"打开",item.Run);
     Add(menu,"在资源管理器中定位",delegate{Shelf.OpenExplorer(item.Full,true);});
+    if(!item.Folder&&(item.Document||(IsBrowser&&DocumentPins.Accepts(item.Full)))){
+     var key=Cleanup.Identity(item.Full);
+     Add(menu,"重命名原文件…",delegate{OriginalDocument.Edit(item.Full,key);});
+    }
+    PinActions(menu,item);
    }
    if(!IsBrowser){
     menu.Items.Add(new ToolStripSeparator());
     Add(menu,"从分类区移出"+(chosen.Length>1?" "+chosen.Length+" 项":"")+"（保留原件）",delegate{Cleanup.Remove(chosen);});
    }
    if(chosen.Length==1){
+    if(!item.Folder&&(item.Document||(IsBrowser&&DocumentPins.Accepts(item.Full)))){
+     var key=Cleanup.Identity(item.Full);
+     Add(menu,"删除原文件（移到回收站）…",delegate{OriginalDocument.Ask(item.Full,key);});
+    }
     var location=Cursor.Position;
     menu.Items.Add(new ToolStripSeparator());
     Add(menu,"Windows 右键菜单…（操作原件）",delegate{
@@ -699,6 +1364,13 @@ class PanelWindow:NativeWindow{
    }
    menu.Items.Add(new ToolStripSeparator());
   }else{ClearSelection();}
+  if(index==0||IsBrowser){
+   var parent=IsBrowser?folderPath:Shelf.Desk;
+   Add(menu,IsBrowser?"在当前目录新建文件夹…":"在桌面新建文件夹…",delegate{NewFolder(parent);});
+   menu.Items.Add(new ToolStripSeparator());
+  }
+  OfficeActions(menu);
+  CategoryActions(menu);
   Cleanup.AddActions(menu);
   if(item==null){
    Add(menu,"打开桌面目录",Shelf.Browse);
@@ -712,9 +1384,38 @@ class PanelWindow:NativeWindow{
   return menu;
  }
  void Menu(int n){
-  var menu=BuildMenu(n);Draw();
+  ShowMenu(BuildMenu(n));
+ }
+ static ContextMenuStrip activeMenu;
+ [DllImport("user32.dll")]static extern short GetAsyncKeyState(int key);
+ [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
+ static bool Inside(ToolStripDropDown popup,Point p){
+  if(!popup.Visible)return false;
+  if(popup.Bounds.Contains(p))return true;
+  foreach(var item in popup.Items.OfType<ToolStripDropDownItem>())
+   if(item.HasDropDownItems&&Inside(item.DropDown,p))return true;
+  return false;
+ }
+ static bool Outside(ToolStripDropDown menu,Point p,bool click,bool escape){
+  return escape||(click&&!Inside(menu,p));
+ }
+ void ShowMenu(ContextMenuStrip menu){
+  Draw();
+  if(activeMenu!=null)activeMenu.Close();
+  activeMenu=menu;
+  // No-activate desktop panels do not always receive a focus-loss message.
+  var dismiss=new Timer{Interval=25};
+  IntPtr foreground=IntPtr.Zero;
+  dismiss.Tick+=delegate{
+   var current=GetForegroundWindow();
+   bool pressed=GetAsyncKeyState(1)<0||GetAsyncKeyState(2)<0||GetAsyncKeyState(4)<0;
+   if(Outside(menu,Cursor.Position,pressed,GetAsyncKeyState(27)<0)||
+      (current!=IntPtr.Zero&&foreground!=current&&current!=menu.Handle&&!Inside(menu,Cursor.Position)))menu.Close();
+  };
+  menu.Closed+=delegate{dismiss.Stop();dismiss.Dispose();if(activeMenu==menu)activeMenu=null;};
   menu.Closed+=delegate{var delay=new Timer{Interval=500};delay.Tick+=delegate{delay.Stop();delay.Dispose();menu.Dispose();};delay.Start();};
   menu.Show(Cursor.Position);
+  foreground=GetForegroundWindow();if(menu.Visible)dismiss.Start();
  }
  protected override void WndProc(ref Message m){
   if(ShellActions.Handle(ref m))return;
@@ -722,7 +1423,8 @@ class PanelWindow:NativeWindow{
   switch(m.Msg){
    case 0x10:Shelf.Stop();return;
    case 0x21:m.Result=(IntPtr)3;return;
-   case 0x201:down=Hit(p);return;
+   case 0x201:press=p;down=Hit(p);return;
+   case 0x200:if(down>=0&&(m.WParam.ToInt64()&1)!=0)Shelf.Guard(delegate{StartDrag(p);});return;
    case 0x202:int n=Hit(p);if(down==n)Shelf.Guard(delegate{Click(n);});down=-1;return;
    case 0x205:Shelf.Guard(delegate{Menu(Hit(p));});return;
    case 0x20a:Flip((short)(m.WParam.ToInt64()>>16)>0?-1:1);return;
@@ -914,7 +1616,7 @@ static class Cleanup {
  [DllImport("kernel32.dll",SetLastError=true)]
  static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,out FileData info);
  // Open metadata only, including for directories and reparse points. Never follow a shortcut.
- static string Identity(string path){
+ public static string Identity(string path){
   try{
    using(var file=CreateFile(path,0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)){
     FileData data;

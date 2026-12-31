@@ -280,6 +280,11 @@ impl WallPanel {
             p.text(tr("Getting today's pictures…"), RectF { y: mid - 10.0, h: 20.0, ..r }, &st);
             return;
         }
+        self.retry_button(p, r, theme, hits, mid);
+    }
+
+    fn retry_button(&self, p: &mut Painter, r: RectF, theme: &Theme, hits: &mut Vec<HitRegion>, mid: f32) {
+        let st = TextStyle { size: 12.5, align: Align::Center, ..TextStyle::default() };
         let label = tr("Try again");
         let bst = TextStyle { weight: 600, color: theme.text, ..st };
         let bw = (p.text_width(label, &bst).ceil() + 28.0).max(100.0);
@@ -414,7 +419,16 @@ impl Panel for WallPanel {
             }
         }
         p.pop_clip();
-        if let Some(t) = &self.trouble {
+        if self.shelves.get(&self.section).is_some_and(|s| !s.looking && s.looked.is_some_and(|(_, _, ok)| !ok)) {
+            let button = RectF { x: strip.x + strip.w - 110.0, y: strip.y + strip.h - 36.0, w: 110.0, h: 34.0 };
+            p.round_rect(button, 15.0, TROUBLE);
+            let mut retry_hits = Vec::new();
+            self.retry_button(p, button, &theme, &mut retry_hits, button.y + 17.0);
+            hits.extend(retry_hits);
+            if let Some(t) = &self.trouble {
+                self.draw_trouble(p, RectF { w: strip.w - 114.0, ..strip }, t);
+            }
+        } else if let Some(t) = &self.trouble {
             self.draw_trouble(p, strip, t);
         }
     }
@@ -424,7 +438,9 @@ impl Panel for WallPanel {
         match a {
             WallAction::Section(s) => {
                 if *s == self.section {
-                    return false;
+                    let shelf = self.shelf();
+                    if shelf.looking || !shelf.looked.is_some_and(|(_, _, ok)| !ok) { return false; }
+                    shelf.looked = None;
                 }
                 self.section = *s;
                 self.section_picked = true;

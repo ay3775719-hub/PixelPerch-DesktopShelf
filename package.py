@@ -9,6 +9,8 @@ if len(sys.argv) != 4:
     sys.exit('Usage: python package.py DesktopShelf.exe pixelperch.exe output.zip')
 shelf, dock, out = map(Path, sys.argv[1:])
 files = {
+    '检查更新.exe': shelf.with_name('检查更新.exe'),
+    '版本.txt': repo / 'portable/版本.txt',
     'DesktopShelf/DesktopShelf.exe': shelf,
     'DesktopShelf/分类.txt': repo / 'portable/分类.txt',
     'PixelPerch-check/portable/PixelPerch/pixelperch.exe': dock,
